@@ -1,0 +1,33 @@
+Muse Switcher
+Copyright (c) 2026 muse-switcher contributors
+Licensed under the MIT License (see LICENSE), except as noted below.
+
+Protocol sidecar (protocol-sidecar/)
+------------------------------------
+The protocol sidecar under protocol-sidecar/ incorporates source code
+extracted from ldjx7/multi-agent-account-manager (叠号) v0.9.10
+(commit cf6084e55084d2885492de0055edfc05bf579550), namely
+src-tauri/src/protocol_muse.rs and src-tauri/src/protocol_client.rs,
+plus field-for-field copies of four data structures from
+src-tauri/src/storage.rs. That code is licensed under the Apache
+License, Version 2.0 (see LICENSE-APACHE-2.0). Extracted files carry
+their provenance in their file headers; modifications made for the
+Switcher integration are marked in place ("Switcher integration" /
+"PoC addition" comments). The remaining sidecar code (main.rs and the
+minimal storage/providers/extensions/platform/proxy_bridge stubs) is
+original to this project and is also distributed under Apache-2.0 to
+keep the sidecar under a single license.
+
+Apache License 2.0 summary: you may use, reproduce and distribute the
+sidecar code subject to the conditions in LICENSE-APACHE-2.0,
+including retaining copyright and attribution notices and stating
+changes. The sidecar is provided "AS IS" without warranties.
+
+MuseMux fork
+-------------
+MuseMux is a fork of Muse Switcher (lucaisgrowing/muse-switcher, MIT)
+maintained at https://github.com/zgyi9023/musemux. Changes include:
+native-protocol group dispatch, confirmation-card suspend/resume,
+quota-aware dispatch, Android group chat and encrypted WebDAV sync,
+per-account memory backup, dispatch API, and rebranding to MuseMux.
+MuseMux is unofficial and not affiliated with Meta / Muse.
