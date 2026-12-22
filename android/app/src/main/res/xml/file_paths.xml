@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="updates"
+        path="updates/" />
+    <!-- P1: artifact bodies + picked attachments opened via chooser -->
+    <files-path
+        name="artifacts"
+        path="artifacts/" />
+    <files-path
+        name="sync-artifacts"
+        path="sync-artifacts/" />
+    <files-path
+        name="attachments"
+        path="attachments/" />
+</paths>

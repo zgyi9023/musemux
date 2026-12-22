@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      Cleartext is permitted at the platform layer ONLY because Android's
+      networkSecurityConfig domain matching cannot express private CIDR
+      ranges (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10),
+      and LAN/Tailscale NAS WebDAV servers commonly serve plain HTTP.
+      Enforcement lives in code and must not be removed:
+        - WebDavSync validates every WebDAV URL (https anywhere, http only
+          for loopback/private/CGNAT/.local hosts) and its OkHttp client
+          re-checks each request in an interceptor; public http is refused.
+        - UpdateInstaller only ever fetches trusted https release URLs and
+          its client rejects http outright.
+        - Account WebViews load https://muse.ai, keep
+          MIXED_CONTENT_NEVER_ALLOW, and block main-frame navigation to
+          public http hosts.
+      Do not add new cleartext callers without the same host validation.
+    -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
