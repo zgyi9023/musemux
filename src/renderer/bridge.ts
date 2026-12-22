@@ -1,0 +1,582 @@
+import type {
+  AppSection,
+  AppSettings,
+  ExternalAgentKind,
+  GroupChatAttachment,
+  GroupMemberRole,
+  GroupQuoteRef,
+  GroupSharedSkill,
+  GroupWorkflowMode,
+  ManagerSnapshot,
+  MemberKey,
+  MemberKind,
+  MuseCodeAuthMode,
+  MuseCodePresetKind,
+  MuseCodeStatus,
+  MuseCodeTestResult,
+  ProxyTestResult,
+  RelayVaultConfig,
+  RelayVaultStatus,
+  ScheduledTaskItem,
+  SkillScope,
+  SyncImportSummary,
+  SyncResultInfo,
+  WebDavConfig,
+  WebDavPushResult,
+  WebDavTestResult,
+} from "../shared/types";
+
+export interface MuseDesktopApi {
+  getSnapshot: () => Promise<ManagerSnapshot>;
+  onSnapshot: (cb: (snap: ManagerSnapshot) => void) => () => void;
+  setSection: (section: AppSection) => Promise<ManagerSnapshot>;
+  setModalOpen: (open: boolean) => Promise<void>;
+  setSidebarCollapsed: (collapsed: boolean) => Promise<void>;
+  reportStageLayout: (layout: {
+    sidebarWidth: number | null;
+    stageTop: number | null;
+    topBarHeight: number | null;
+    viewportWidth: number;
+    viewportHeight: number;
+  }) => Promise<void>;
+  startWindowDrag: () => Promise<void>;
+  toggleWindowZoom: () => Promise<void>;
+  setMiniMode: (enabled: boolean) => Promise<{ mini: boolean }>;
+  setSplitView: (
+    secondaryAccountId: string | null,
+    ratio?: number
+  ) => Promise<{ secondaryAccountId: string | null; ratio: number }>;
+  setActiveMuseZoom: (deltaOrZero: number) => Promise<{ zoomPercent: number }>;
+  freeBackgroundMemory: () => Promise<{ freed: number; warmCount: number }>;
+  scanScheduledTasks: () => Promise<ScheduledTaskItem[]>;
+  readActiveMuseLatestReply: () => Promise<{ ok: boolean; text: string; accountId?: string }>;
+
+  createAccount: (payload: {
+    alias?: string;
+    note?: string;
+    proxyUrl?: string;
+    timezone?: string;
+    cookieText?: string;
+    tags?: string[];
+    pinned?: boolean;
+    protocolEnabled?: boolean;
+  }) => Promise<ManagerSnapshot>;
+  selectAccount: (accountId: string) => Promise<ManagerSnapshot>;
+  updateAccount: (payload: {
+    accountId: string;
+    alias?: string;
+    email?: string | null;
+    note?: string;
+    proxyUrl?: string | null;
+    timezone?: string | null;
+    cookieText?: string;
+    tags?: string[];
+    pinned?: boolean;
+    protocolEnabled?: boolean;
+  }) => Promise<ManagerSnapshot>;
+  togglePinAccount: (accountId: string) => Promise<ManagerSnapshot>;
+  deleteAccount: (accountId: string) => Promise<ManagerSnapshot>;
+  reorderAccounts: (orderedIds: string[]) => Promise<ManagerSnapshot>;
+  clearAccountSession: (accountId: string) => Promise<ManagerSnapshot>;
+  refreshAccountQuota: (accountId?: string) => Promise<ManagerSnapshot>;
+  copyAccountCookies: (
+    accountId: string,
+    format: "json" | "netscape" | "header"
+  ) => Promise<{ count: number; format: string }>;
+  testProxy: (proxyUrl: string) => Promise<ProxyTestResult>;
+  reloadActiveMuse: () => Promise<void>;
+  navigateActiveMuse: (action: "back" | "forward" | "home") => Promise<void>;
+  copyActiveMuseUrl: () => Promise<{ url: string }>;
+  switchToBestQuotaAccount: () => Promise<ManagerSnapshot>;
+  continueConversationOnBestAccount: () => Promise<ManagerSnapshot>;
+  upsertQuickPrompt: (payload: { id?: string; label: string; content: string }) => Promise<ManagerSnapshot>;
+  deleteQuickPrompt: (id: string) => Promise<ManagerSnapshot>;
+  openMetaAccountCenter: (accountId: string) => Promise<ManagerSnapshot>;
+  openMuseSpaces: (accountId: string) => Promise<ManagerSnapshot>;
+  openExternalUrl: (url: string) => Promise<void>;
+  revealDownload: (path?: string) => Promise<boolean>;
+  cancelDownload: (id: string) => Promise<ManagerSnapshot>;
+  clearFinishedDownloads: () => Promise<ManagerSnapshot>;
+  injectTextToActiveMuse: (
+    text: string,
+    autoSubmit?: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  injectTextToAccount: (
+    accountId: string,
+    text: string,
+    autoSubmit?: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  exportActiveConversation: () => Promise<{ savedPath?: string; messageCount: number }>;
+
+  selectGroupChat: (groupId: string | null) => Promise<ManagerSnapshot>;
+  createGroupChat: (name: string, members: MemberKey[]) => Promise<ManagerSnapshot>;
+  updateGroupChat: (groupId: string, name: string, members: MemberKey[]) => Promise<ManagerSnapshot>;
+  deleteGroupChat: (groupId: string) => Promise<ManagerSnapshot>;
+  updateGroupKnowledge: (payload: {
+    groupId: string;
+    sharedContext: string;
+    sharedSkills: GroupSharedSkill[];
+    memberRoles: GroupMemberRole[];
+  }) => Promise<ManagerSnapshot>;
+  appendGroupSharedContext: (groupId: string, snippet: string) => Promise<ManagerSnapshot>;
+  updateGroupBrief: (payload: { groupId: string; text: string }) => Promise<ManagerSnapshot>;
+  pinLatestRoundConclusion: (groupId: string) => Promise<ManagerSnapshot>;
+  updateGroupWorkflow: (
+    groupId: string,
+    workflowMode: GroupWorkflowMode,
+    maxRelayHops: number
+  ) => Promise<ManagerSnapshot>;
+  startGroupNewTopic: (groupId: string, keepSharedContext: boolean) => Promise<ManagerSnapshot>;
+  sendGroupMessage: (payload: {
+    groupId: string;
+    content: string;
+    targetMembers?: MemberKey[];
+    autoChannels?: MemberKind[];
+    attachments?: GroupChatAttachment[];
+    quote?: GroupQuoteRef | null;
+    discussionRounds?: number;
+  }) => Promise<ManagerSnapshot>;
+  stopGroupGeneration: (groupId: string) => Promise<ManagerSnapshot>;
+  retryGroupMessage: (groupId: string, messageId: string) => Promise<ManagerSnapshot>;
+  decideGroupApproval: (payload: {
+    groupId: string;
+    messageId: string;
+    decision: string;
+  }) => Promise<ManagerSnapshot>;
+  saveGroupShareImage: (
+    dataUrl: string,
+    suggestedName: string
+  ) => Promise<{ savedPath: string | null }>;
+  // P1 video / large-file attachments & artifacts
+  pickGroupAttachments: () => Promise<{
+    canceled: boolean;
+    attachments: GroupChatAttachment[];
+  }>;
+  uploadAttachmentChunk: (payload: {
+    phase: "begin" | "chunk" | "finish" | "abort";
+    uploadId?: string;
+    name?: string;
+    dataBase64?: string;
+    sizeBytes?: number;
+  }) => Promise<{
+    uploadId?: string;
+    receivedBytes?: number;
+    attachment?: GroupChatAttachment;
+  }>;
+  getArtifactPreview: (payload: {
+    messageId: string;
+    index: number;
+  }) => Promise<{ dataUrl: string; kind: string; mimeType: string; name: string }>;
+  saveGroupArtifact: (payload: {
+    messageId: string;
+    index: number;
+  }) => Promise<{ savedPath?: string; canceled?: boolean }>;
+  exportGroupChat: (payload: {
+    groupId: string;
+    format: "md" | "json";
+  }) => Promise<{ savedPath?: string; canceled?: boolean; messageCount?: number }>;
+  createDirectChat: (payload: { member: MemberKey }) => Promise<ManagerSnapshot>;
+  selectDirectChat: (id: string | null) => Promise<ManagerSnapshot>;
+  deleteDirectChat: (id: string) => Promise<ManagerSnapshot>;
+  setDirectChatModel: (payload: {
+    chatId: string;
+    model: string | null;
+  }) => Promise<ManagerSnapshot>;
+  sendDirectMessage: (payload: {
+    chatId: string;
+    content: string;
+    attachments?: GroupChatAttachment[];
+  }) => Promise<ManagerSnapshot>;
+  stopDirectChat: (id: string) => Promise<ManagerSnapshot>;
+  setGroupMemberModel: (payload: {
+    groupId: string;
+    member: MemberKey;
+    model: string | null;
+  }) => Promise<ManagerSnapshot>;
+  fetchExternalModels: (agentId: string) => Promise<{ models: string[] }>;
+  decideDirectApproval: (payload: {
+    chatId: string;
+    messageId: string;
+    decision: string;
+  }) => Promise<ManagerSnapshot>;
+  archiveGroupMessages: (payload: {
+    groupId: string;
+    keepDays: number;
+    keepCount: number;
+    backupConfirmed: boolean;
+  }) => Promise<ManagerSnapshot>;
+
+  upsertExternalAgent: (payload: {
+    id?: string;
+    kind: ExternalAgentKind;
+    name: string;
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+    modelPresets?: string[];
+    command?: string;
+    args?: string[];
+    workdir?: string | null;
+  }) => Promise<ManagerSnapshot>;
+  deleteExternalAgent: (id: string) => Promise<ManagerSnapshot>;
+
+  getMuseCodeStatus: () => Promise<MuseCodeStatus>;
+  upsertMuseCodeProvider: (payload: {
+    id?: string;
+    name: string;
+    preset: MuseCodePresetKind;
+    baseUrl: string;
+    apiKey?: string;
+    model?: string;
+    authMode?: MuseCodeAuthMode;
+    lastLatencyMs?: number | null;
+    availableModels?: string[];
+  }) => Promise<ManagerSnapshot>;
+  deleteMuseCodeProvider: (id: string) => Promise<ManagerSnapshot>;
+  applyMuseCodeProvider: (id: string) => Promise<ManagerSnapshot>;
+  testMuseCodeProvider: (payload: {
+    id?: string;
+    baseUrl: string;
+    apiKey?: string;
+    authMode?: MuseCodeAuthMode;
+  }) => Promise<MuseCodeTestResult>;
+  restoreMuseCodeBackup: () => Promise<ManagerSnapshot>;
+  openMuseCodeSettingsFile: () => Promise<{ ok: boolean; path: string }>;
+  setMuseCodeProxyConfig: (payload: { enabled: boolean; port?: number }) => Promise<ManagerSnapshot>;
+  resetUsageStats: (scope?: "all" | "muse" | "byok") => Promise<ManagerSnapshot>;
+
+  upsertSkill: (payload: {
+    id?: string;
+    name: string;
+    slug?: string;
+    description?: string;
+    category?: string;
+    scope?: SkillScope;
+    content: string;
+    enabled?: boolean;
+  }) => Promise<ManagerSnapshot>;
+  toggleSkill: (id: string, enabled: boolean) => Promise<ManagerSnapshot>;
+  deleteSkill: (id: string) => Promise<ManagerSnapshot>;
+  importSkillMarkdownFiles: () => Promise<{ snapshot: ManagerSnapshot; imported: number }>;
+  scanLocalSkillsFolder: (
+    dirPath?: string
+  ) => Promise<{ snapshot: ManagerSnapshot; imported: number; dirPath: string | null }>;
+  exportSkillMarkdown: (id: string) => Promise<{ savedPath: string | null }>;
+  attachSkillToGroup: (skillId: string, groupId: string) => Promise<ManagerSnapshot>;
+
+  togglePlugin: (pluginId: string, enabled: boolean) => Promise<ManagerSnapshot>;
+  updatePluginConfig: (
+    pluginId: string,
+    config: Record<string, unknown>,
+    customCss?: string
+  ) => Promise<ManagerSnapshot>;
+  installCustomPlugin: (rawJson: string) => Promise<ManagerSnapshot>;
+  importPluginJsonFile: () => Promise<{ snapshot: ManagerSnapshot; pluginName: string | null }>;
+  exportPluginJson: (pluginId: string) => Promise<{ savedPath: string | null }>;
+  deletePlugin: (pluginId: string) => Promise<ManagerSnapshot>;
+  runPluginWebhook: (pluginId: string, webhookId: string, input: string) => Promise<{ output: string }>;
+
+  saveSiteAdapterOverrides: (rawJson: string) => Promise<ManagerSnapshot>;
+  resetSiteAdapterOverrides: () => Promise<ManagerSnapshot>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<ManagerSnapshot>;
+
+  exportEncryptedBackup: (
+    passphrase: string
+  ) => Promise<{ savedPath: string | null; accountCount: number; cookieAccountCount: number }>;
+  importEncryptedBackup: (
+    passphrase: string
+  ) => Promise<{ snapshot: ManagerSnapshot; summary: SyncImportSummary | null }>;
+  importLegacyChromeExport: () => Promise<{ snapshot: ManagerSnapshot; imported: number }>;
+  testWebDav: (cfg: WebDavConfig) => Promise<WebDavTestResult>;
+  pushWebDav: (cfg: WebDavConfig, passphrase: string) => Promise<WebDavPushResult>;
+  pullWebDav: (
+    cfg: WebDavConfig,
+    passphrase: string
+  ) => Promise<{ snapshot: ManagerSnapshot; summary: SyncImportSummary }>;
+  syncNow: (
+    cfg: WebDavConfig,
+    passphrase: string,
+    forceReset: boolean
+  ) => Promise<{ snapshot: ManagerSnapshot; result: SyncResultInfo }>;
+  exportSyncPackage: (passphrase: string) => Promise<{ savedPath: string | null }>;
+  importSyncPackage: (
+    passphrase: string
+  ) => Promise<{ snapshot: ManagerSnapshot; result: SyncResultInfo | null }>;
+  /** Milestone D: dismiss one conflict copy (index) or all (-1). */
+  dismissSyncConflict: (index: number) => Promise<ManagerSnapshot>;
+
+  /** Memory backup: arm/clear the in-memory sync/backup passphrase. */
+  setMemoryBackupPassphrase: (passphrase: string) => Promise<ManagerSnapshot>;
+  memoryBackupNow: (accountId: string, passphrase?: string) => Promise<ManagerSnapshot>;
+  setMemoryBackupEnabled: (accountId: string, enabled: boolean) => Promise<ManagerSnapshot>;
+  deleteMemoryBackup: (backupId: string) => Promise<ManagerSnapshot>;
+  previewMemoryBackup: (
+    backupId: string,
+    passphrase?: string
+  ) => Promise<{
+    backupId: string;
+    sha256: string;
+    sections: Array<{ name: string; charCount: number }>;
+  }>;
+  exportMemoryBackup: (
+    backupId: string,
+    passphrase?: string
+  ) => Promise<{ savedPath: string | null }>;
+  restoreMemoryBackup: (payload: {
+    backupId: string;
+    targetAccountId: string;
+    mode: "merge" | "overwrite";
+    passphrase?: string;
+  }) => Promise<ManagerSnapshot>;
+  decideMemoryBackupApproval: (payload: {
+    jobId: string;
+    decision: string;
+  }) => Promise<ManagerSnapshot>;
+
+  checkForUpdates: (silent?: boolean) => Promise<ManagerSnapshot>;
+  installUpdate: () => Promise<ManagerSnapshot>;
+  updateRelayConfig: (patch: {
+    enabled?: boolean;
+    port?: number;
+    relayUrl?: string;
+    mobileBaseUrl?: string;
+  }) => Promise<ManagerSnapshot>;
+  testRelayEndpoint: (relayUrl: string) => Promise<{
+    ok: boolean;
+    normalizedUrl: string;
+    summary: string;
+    hint: string;
+    steps: Array<{ id: string; label: string; ok: boolean; detail: string; ms?: number }>;
+  }>;
+  resetRelaySecrets: () => Promise<ManagerSnapshot>;
+
+  saveRelayVaultConfig: (config: RelayVaultConfig) => Promise<ManagerSnapshot>;
+  pickRelayVaultFolder: () => Promise<{ path: string | null }>;
+  backupRelayVaultNow: (accountId?: string | null) => Promise<{
+    snapshot: ManagerSnapshot;
+    backedUpCount: number;
+    targetLabel: string;
+    message: string;
+  }>;
+  readPeerVaultAndInject: (
+    ruleId: string,
+    autoSubmit?: boolean
+  ) => Promise<{
+    snapshot: ManagerSnapshot;
+    injected: boolean;
+    message: string;
+  }>;
+  triggerEmergencyRelay: (
+    sourceAccountId: string,
+    targetAccountId?: string | null,
+    reason?: string
+  ) => Promise<{
+    snapshot: ManagerSnapshot;
+    dispatched: boolean;
+    targetAlias: string | null;
+    fileName: string | null;
+    message: string;
+  }>;
+  scanEmergencyHandoffNow: (autoDispatch?: boolean) => Promise<{
+    snapshot: ManagerSnapshot;
+    pendingCount: number;
+    dispatchedCount: number;
+    status: RelayVaultStatus;
+    message: string;
+  }>;
+}
+
+declare global {
+  interface Window {
+    webkit?: {
+      messageHandlers?: {
+        museBridge?: {
+          postMessage: (msg: { method: string; args: unknown[] }) => Promise<unknown>;
+        };
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+    __museOnSnapshot?: (snap: ManagerSnapshot) => void;
+  }
+}
+
+const listeners = new Set<(snap: ManagerSnapshot) => void>();
+window.__museOnSnapshot = (snap: ManagerSnapshot) => {
+  for (const cb of listeners) cb(snap);
+};
+
+async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
+  const macHandler = window.webkit?.messageHandlers?.museBridge;
+  if (macHandler) {
+    return (await macHandler.postMessage({ method, args })) as T;
+  }
+  const tauriInvoke = window.__TAURI_INTERNALS__?.invoke;
+  if (tauriInvoke) {
+    return await tauriInvoke<T>("muse_dispatch", { method, args });
+  }
+  throw new Error("请在 MuseMux 桌面客户端中运行");
+}
+
+export function createNativeMuseApi(): MuseDesktopApi {
+  return {
+    getSnapshot: () => invoke("getSnapshot"),
+    onSnapshot: (cb) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    setSection: (section) => invoke("setSection", section),
+    setModalOpen: (open) => invoke("setModalOpen", open),
+    setSidebarCollapsed: (collapsed) => invoke("setSidebarCollapsed", collapsed),
+    reportStageLayout: (layout) => invoke("reportStageLayout", layout),
+    startWindowDrag: () => invoke("startWindowDrag"),
+    toggleWindowZoom: () => invoke("toggleWindowZoom"),
+    setMiniMode: (enabled) => invoke("setMiniMode", Boolean(enabled)),
+    setSplitView: (secondaryAccountId, ratio) =>
+      invoke("setSplitView", secondaryAccountId ?? "", typeof ratio === "number" ? ratio : -1),
+    setActiveMuseZoom: (deltaOrZero) => invoke("setActiveMuseZoom", Number(deltaOrZero)),
+    freeBackgroundMemory: () => invoke("freeBackgroundMemory"),
+    scanScheduledTasks: () => invoke("scanScheduledTasks"),
+    readActiveMuseLatestReply: () => invoke("readActiveMuseLatestReply"),
+
+    createAccount: (payload) => invoke("createAccount", payload),
+    selectAccount: (accountId) => invoke("selectAccount", accountId),
+    updateAccount: (payload) => invoke("updateAccount", payload),
+    togglePinAccount: (accountId) => invoke("togglePinAccount", accountId),
+    deleteAccount: (accountId) => invoke("deleteAccount", accountId),
+    reorderAccounts: (orderedIds) => invoke("reorderAccounts", orderedIds),
+    clearAccountSession: (accountId) => invoke("clearAccountSession", accountId),
+    refreshAccountQuota: (accountId) => invoke("refreshAccountQuota", accountId ?? ""),
+    copyAccountCookies: (accountId, format) => invoke("copyAccountCookies", accountId, format),
+    testProxy: (proxyUrl) => invoke("testProxy", proxyUrl),
+    reloadActiveMuse: () => invoke("reloadActiveMuse"),
+    navigateActiveMuse: (action) => invoke("navigateActiveMuse", action),
+    copyActiveMuseUrl: () => invoke("copyActiveMuseUrl"),
+    switchToBestQuotaAccount: () => invoke("switchToBestQuotaAccount"),
+    continueConversationOnBestAccount: () => invoke("continueConversationOnBestAccount"),
+    upsertQuickPrompt: (payload) => invoke("upsertQuickPrompt", payload),
+    deleteQuickPrompt: (id) => invoke("deleteQuickPrompt", id),
+    openMetaAccountCenter: (accountId) => invoke("openMetaAccountCenter", accountId),
+    openMuseSpaces: (accountId) => invoke("openMuseSpaces", accountId),
+    openExternalUrl: (url) => invoke("openExternalUrl", url),
+    revealDownload: (path) => invoke("revealDownload", path ?? ""),
+    cancelDownload: (id) => invoke("cancelDownload", id),
+    clearFinishedDownloads: () => invoke("clearFinishedDownloads"),
+    injectTextToActiveMuse: (text, autoSubmit) => invoke("injectTextToActiveMuse", text, Boolean(autoSubmit)),
+    injectTextToAccount: (accountId, text, autoSubmit) =>
+      invoke("injectTextToAccount", accountId, text, Boolean(autoSubmit)),
+    exportActiveConversation: () => invoke("exportActiveConversation"),
+
+    selectGroupChat: (groupId) => invoke("selectGroupChat", groupId),
+    createGroupChat: (name, members) => invoke("createGroupChat", name, members),
+    updateGroupChat: (groupId, name, members) => invoke("updateGroupChat", groupId, name, members),
+    deleteGroupChat: (groupId) => invoke("deleteGroupChat", groupId),
+    updateGroupKnowledge: (payload) => invoke("updateGroupKnowledge", payload),
+    updateGroupBrief: (payload) => invoke("updateGroupBrief", payload),
+    appendGroupSharedContext: (groupId, snippet) => invoke("appendGroupSharedContext", groupId, snippet),
+    pinLatestRoundConclusion: (groupId) => invoke("pinLatestRoundConclusion", groupId),
+    updateGroupWorkflow: (groupId, workflowMode, maxRelayHops) =>
+      invoke("updateGroupWorkflow", groupId, workflowMode, maxRelayHops),
+    startGroupNewTopic: (groupId, keepSharedContext) =>
+      invoke("startGroupNewTopic", groupId, keepSharedContext),
+    sendGroupMessage: (payload) => invoke("sendGroupMessage", payload),
+    stopGroupGeneration: (groupId) => invoke("stopGroupGeneration", groupId),
+    retryGroupMessage: (groupId, messageId) => invoke("retryGroupMessage", groupId, messageId),
+    decideGroupApproval: (payload) => invoke("decideGroupApproval", payload),
+    saveGroupShareImage: (dataUrl, suggestedName) =>
+      invoke("saveGroupShareImage", dataUrl, suggestedName),
+    pickGroupAttachments: () => invoke("pickGroupAttachments"),
+    uploadAttachmentChunk: (payload) => invoke("uploadAttachmentChunk", payload),
+    getArtifactPreview: (payload) => invoke("getArtifactPreview", payload),
+    saveGroupArtifact: (payload) => invoke("saveGroupArtifact", payload),
+    exportGroupChat: (payload) => invoke("exportGroupChat", payload),
+    archiveGroupMessages: (payload) => invoke("archiveGroupMessages", payload),
+    createDirectChat: (payload) => invoke("createDirectChat", payload),
+    selectDirectChat: (id) => invoke("selectDirectChat", id),
+    deleteDirectChat: (id) => invoke("deleteDirectChat", id),
+    setDirectChatModel: (payload) => invoke("setDirectChatModel", payload),
+    sendDirectMessage: (payload) => invoke("sendDirectMessage", payload),
+    stopDirectChat: (id) => invoke("stopDirectChat", id),
+    setGroupMemberModel: (payload) => invoke("setGroupMemberModel", payload),
+    fetchExternalModels: (agentId) => invoke("fetchExternalModels", agentId),
+    decideDirectApproval: (payload) => invoke("decideDirectApproval", payload),
+
+    upsertExternalAgent: (payload) => invoke("upsertExternalAgent", payload),
+    deleteExternalAgent: (id) => invoke("deleteExternalAgent", id),
+
+    getMuseCodeStatus: () => invoke("getMuseCodeStatus"),
+    upsertMuseCodeProvider: (payload) => invoke("upsertMuseCodeProvider", payload),
+    deleteMuseCodeProvider: (id) => invoke("deleteMuseCodeProvider", id),
+    applyMuseCodeProvider: (id) => invoke("applyMuseCodeProvider", id),
+    testMuseCodeProvider: (payload) => invoke("testMuseCodeProvider", payload),
+    restoreMuseCodeBackup: () => invoke("restoreMuseCodeBackup"),
+    openMuseCodeSettingsFile: () => invoke("openMuseCodeSettingsFile"),
+    setMuseCodeProxyConfig: (payload) => invoke("setMuseCodeProxyConfig", payload),
+    resetUsageStats: (scope) => invoke("resetUsageStats", scope ?? "all"),
+
+    upsertSkill: (payload) => invoke("upsertSkill", payload),
+    toggleSkill: (id, enabled) => invoke("toggleSkill", id, enabled),
+    deleteSkill: (id) => invoke("deleteSkill", id),
+    importSkillMarkdownFiles: () => invoke("importSkillMarkdownFiles"),
+    scanLocalSkillsFolder: (dirPath) => invoke("scanLocalSkillsFolder", dirPath ?? ""),
+    exportSkillMarkdown: (id) => invoke("exportSkillMarkdown", id),
+    attachSkillToGroup: (skillId, groupId) => invoke("attachSkillToGroup", skillId, groupId),
+
+    togglePlugin: (pluginId, enabled) => invoke("togglePlugin", pluginId, enabled),
+    updatePluginConfig: (pluginId, config, customCss) =>
+      invoke("updatePluginConfig", pluginId, config, customCss),
+    installCustomPlugin: (rawJson) => invoke("installCustomPlugin", rawJson),
+    importPluginJsonFile: () => invoke("importPluginJsonFile"),
+    exportPluginJson: (pluginId) => invoke("exportPluginJson", pluginId),
+    deletePlugin: (pluginId) => invoke("deletePlugin", pluginId),
+    runPluginWebhook: (pluginId, webhookId, input) =>
+      invoke("runPluginWebhook", pluginId, webhookId, input),
+
+    saveSiteAdapterOverrides: (rawJson) => invoke("saveSiteAdapterOverrides", rawJson),
+    resetSiteAdapterOverrides: () => invoke("resetSiteAdapterOverrides"),
+    updateSettings: (patch) => invoke("updateSettings", patch),
+
+    exportEncryptedBackup: (passphrase) => invoke("exportEncryptedBackup", passphrase),
+    importEncryptedBackup: (passphrase) => invoke("importEncryptedBackup", passphrase),
+    importLegacyChromeExport: () => invoke("importLegacyChromeExport"),
+    testWebDav: (cfg) => invoke("testWebDav", cfg),
+    pushWebDav: (cfg, passphrase) => invoke("pushWebDav", cfg, passphrase),
+    pullWebDav: (cfg, passphrase) => invoke("pullWebDav", cfg, passphrase),
+    syncNow: (cfg, passphrase, forceReset) => invoke("syncNow", cfg, passphrase, Boolean(forceReset)),
+    exportSyncPackage: (passphrase) => invoke("exportSyncPackage", passphrase),
+    importSyncPackage: (passphrase) => invoke("importSyncPackage", passphrase),
+    dismissSyncConflict: (index) => invoke("dismissSyncConflict", index),
+
+    setMemoryBackupPassphrase: (passphrase) =>
+      invoke("setMemoryBackupPassphrase", passphrase),
+    memoryBackupNow: (accountId, passphrase) =>
+      invoke("memoryBackupNow", accountId, passphrase ?? ""),
+    setMemoryBackupEnabled: (accountId, enabled) =>
+      invoke("setMemoryBackupEnabled", accountId, Boolean(enabled)),
+    deleteMemoryBackup: (backupId) => invoke("deleteMemoryBackup", backupId),
+    previewMemoryBackup: (backupId, passphrase) =>
+      invoke("previewMemoryBackup", backupId, passphrase ?? ""),
+    exportMemoryBackup: (backupId, passphrase) =>
+      invoke("exportMemoryBackup", backupId, passphrase ?? ""),
+    restoreMemoryBackup: (payload) => invoke("restoreMemoryBackup", payload),
+    decideMemoryBackupApproval: (payload) =>
+      invoke("decideMemoryBackupApproval", payload),
+
+    checkForUpdates: (silent) => invoke("checkForUpdates", Boolean(silent)),
+    installUpdate: () => invoke("installUpdate"),
+    updateRelayConfig: (patch) => invoke("updateRelayConfig", patch),
+    testRelayEndpoint: (relayUrl) => invoke("testRelayEndpoint", relayUrl),
+    resetRelaySecrets: () => invoke("resetRelaySecrets"),
+
+    saveRelayVaultConfig: (config) => invoke("saveRelayVaultConfig", config),
+    pickRelayVaultFolder: () => invoke("pickRelayVaultFolder"),
+    backupRelayVaultNow: (accountId) => invoke("backupRelayVaultNow", accountId ?? ""),
+    readPeerVaultAndInject: (ruleId, autoSubmit) =>
+      invoke("readPeerVaultAndInject", ruleId, Boolean(autoSubmit)),
+    triggerEmergencyRelay: (sourceAccountId, targetAccountId, reason) =>
+      invoke("triggerEmergencyRelay", sourceAccountId, targetAccountId ?? "", reason ?? "manual"),
+    scanEmergencyHandoffNow: (autoDispatch) =>
+      invoke("scanEmergencyHandoffNow", autoDispatch !== false),
+  };
+}
