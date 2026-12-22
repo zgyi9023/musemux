@@ -1,0 +1,127 @@
+name: Build Windows Client
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v1.5.0) to attach the Windows installer to"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: windows/src-tauri
+
+      - name: Install dependencies, run audit gate/tests, and build shared UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run audit:gate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:mobile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows Rust unit tests
+        shell: pwsh
+        working-directory: windows/src-tauri
+        run: |
+          cargo test --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        working-directory: windows
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package standardized installer & checksum
+        shell: pwsh
+        run: |
+          $ver = (node -p "require('./package.json').version").Trim()
+          $nsisDir = "windows/src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) {
+            throw "NSIS installer not found in $nsisDir"
+          }
+          New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
+          $outName = "Muse-Switcher-$ver-Windows-x64-setup.exe"
+          $outPath = Join-Path "dist-windows" $outName
+          Copy-Item -Path $exe.FullName -Destination $outPath -Force
+          $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $outName" | Out-File -FilePath "$outPath.sha256" -Encoding ascii -NoNewline
+          Write-Host "Built: $outPath ($(([math]::Round($exe.Length / 1MB, 2))) MB)"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-switcher-windows-x64
+          path: dist-windows/*
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release (if release exists, including draft)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = ""
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.release_tag }}" -ne "") {
+            $tag = "${{ inputs.release_tag }}"
+          }
+          if ($tag -eq "") {
+            Write-Host "No release tag specified; skipping release upload."
+            exit 0
+          }
+          $relId = (gh api "repos/${{ github.repository }}/releases?per_page=100" --jq ".[] | select(.tag_name == `"$tag`") | .id" | Select-Object -First 1)
+          if (-not $relId) {
+            Write-Host "Release $tag does not exist yet (not even as draft); skipping release upload."
+            exit 0
+          }
+          $exe = Get-ChildItem -Path "dist-windows" -Filter "*.exe" | Select-Object -First 1
+          $files = @($exe)
+          $shaPath = "$($exe.FullName).sha256"
+          if (Test-Path $shaPath) { $files += (Get-Item $shaPath) }
+          foreach ($f in $files) {
+            $oldId = (gh api "repos/${{ github.repository }}/releases/$relId/assets" --jq ".[] | select(.name == `"$($f.Name)`") | .id" | Select-Object -First 1)
+            if ($oldId) {
+              gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$oldId" > $null
+            }
+            $encName = [System.Uri]::EscapeDataString($f.Name)
+            gh api -X POST -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/${{ github.repository }}/releases/$relId/assets?name=$encName" --input $f.FullName > $null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Uploaded $($f.Name) to GitHub Release $tag (id=$relId)"
+          }
