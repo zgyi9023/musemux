@@ -1,0 +1,6990 @@
+use crate::crypto_backup::{
+  decrypt_backup_envelope, encrypt_backup_payload, extract_email_hint_from_cookies,
+  format_cookies_export, is_muse_allowed_cookie_domain, normalize_account_proxy,
+  parse_cookie_input, parse_legacy_chrome_export, pull_encrypted_webdav, push_encrypted_webdav,
+  summarize_cookie_expiry, test_proxy_connection, test_webdav_connection,
+};
+use crate::group_engine::{
+  build_commander_stage_instruction, build_discussion_round_instruction, build_group_member_prompt,
+  build_review_stage_instruction, evaluate_account_quota, execute_local_cli_turn,
+  execute_openai_api_turn, execute_plugin_webhook, is_valid_group_image_data_url,
+  parse_at_mentions, parse_skill_markdown, scan_local_skills_directory, serialize_skill_markdown,
+  slugify_skill_name, summarize_latest_round, validate_custom_plugin_manifest, AccountQuotaEval,
+  EligibleMember,
+};
+use crate::models::{
+  ensure_builtin_plugins, generate_random_hex, generate_relay_e2ee_key, load_store,
+  merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
+  AccountPageError, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
+  GroupChatAttachment, GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupQuoteRef,
+  GroupSharedSkill, ManagerSnapshot, MemberKey, MuseAccountRecord, MuseCodeProviderRecord,
+  MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
+  RelayVaultAccountProfile, RelayVaultConfig, RelayVaultEmergencyTask, RelayVaultStatus,
+  SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, UpdateState,
+  WebDavConfig,
+};
+use crate::muse_code;
+use crate::muse_scripts;
+use crate::proxy_relay::{parse_authenticated_upstream, ProxyRelay};
+use crate::relay_vault;
+use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::webview::cookie::{time::OffsetDateTime, Cookie as WebCookie, Expiration, SameSite};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager};
+use tokio::sync::{Mutex, Notify};
+use url::Url;
+
+const SIDEBAR_WIDTH: f64 = 284.0;
+const TOP_BAR_HEIGHT: f64 = 44.0;
+const ACCOUNT_SUBBAR_HEIGHT: f64 = 78.0;
+const SPLIT_HEADER_HEIGHT: f64 = 32.0;
+const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
+const MAX_WARM_VIEWS: usize = 8;
+
+/// Stage insets measured by the manager webview, in CSS pixels, together
+/// with the CSS viewport they were measured in. WebView2 scales the manager
+/// UI for the Windows text-size setting (and page zoom), which shrinks the
+/// CSS viewport without changing the window's logical size, so CSS values
+/// convert back with window_size / viewport_size.
+#[derive(Debug, Clone, Copy)]
+struct MeasuredStageLayout {
+  sidebar_width: Option<f64>,
+  stage_top: Option<f64>,
+  top_bar_height: Option<f64>,
+  viewport_width: f64,
+  viewport_height: f64,
+}
+const AUTO_ROUTE_COOLDOWN_MS: i64 = 45_000;
+
+struct WarmEntry {
+  account_id: String,
+  webview_label: String,
+  ready: bool,
+  is_foreground: bool,
+  last_used_ms: i64,
+}
+
+struct InnerState {
+  user_data_dir: PathBuf,
+  store_path: PathBuf,
+  skills_dir: PathBuf,
+  store: MuseStoreFile,
+  active_section: String,
+  active_account_id: Option<String>,
+  active_group_id: Option<String>,
+  modal_open: bool,
+  sidebar_collapsed: bool,
+  mini_mode: bool,
+  measured_layout: Option<MeasuredStageLayout>,
+  pre_mini_size: Option<(f64, f64)>,
+  split_secondary_account_id: Option<String>,
+  split_ratio: f64,
+  active_zoom: HashMap<String, f64>,
+  notice: Option<String>,
+  update_state: UpdateState,
+  warm_pool: HashMap<String, WarmEntry>,
+  account_errors: HashMap<String, String>,
+  account_bot_states: HashMap<String, String>,
+  syncing_account_ids: HashSet<String>,
+  typed_email_hints: HashMap<String, String>,
+  busy_members: HashSet<String>,
+  in_flight_group_counts: HashMap<String, usize>,
+  active_member_turns: HashSet<String>,
+  group_run_gen: HashMap<String, u64>,
+  group_cancel_flags: HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>,
+  cooldown_until_ms: HashMap<String, i64>,
+  last_assigned_ms: HashMap<String, i64>,
+  sticky_channel_account: HashMap<String, MemberKey>,
+  group_context_synced: HashMap<String, String>,
+  downloads: Vec<DownloadItemRecord>,
+  pending_dl_by_url: HashMap<String, VecDeque<(String, PathBuf)>>,
+  relay_state: RelayState,
+  relay_vault_status: RelayVaultStatus,
+  relay_vault_cooldowns: HashMap<String, i64>,
+  relay_vault_latched_accounts: HashSet<String>,
+  dispatched_emergency_files: VecDeque<String>,
+  relay_vault_last_scan_ms: i64,
+  proxy_relays: HashMap<String, ProxyRelay>,
+}
+
+pub struct AppManager {
+  inner: Mutex<InnerState>,
+  relay_vault_sem: Arc<tokio::sync::Semaphore>,
+  usage_tracker: Arc<crate::usage::UsageTracker>,
+  muse_code_proxy: Arc<crate::muse_code_proxy::MuseCodeProxyServer>,
+  minimize_to_tray_flag: AtomicBool,
+}
+
+fn is_safe_account_id(id: &str) -> bool {
+  !id.is_empty()
+    && id.len() <= 64
+    && id
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn remap_member_key_account_id(mk: &mut MemberKey, remapped: &HashMap<String, String>) {
+  if mk.kind == "muse" {
+    if let Some(new_id) = remapped.get(&mk.id) {
+      mk.id = new_id.clone();
+    }
+  }
+}
+
+fn remap_group_chat_account_ids(g: &mut GroupChatRecord, remapped: &HashMap<String, String>) {
+  if remapped.is_empty() {
+    return;
+  }
+  for m in &mut g.members {
+    remap_member_key_account_id(m, remapped);
+  }
+  for r in &mut g.member_roles {
+    remap_member_key_account_id(&mut r.member, remapped);
+  }
+  for msg in &mut g.messages {
+    if let Some(ref mut sender) = msg.sender {
+      remap_member_key_account_id(sender, remapped);
+    }
+    for t in &mut msg.targets {
+      remap_member_key_account_id(t, remapped);
+    }
+  }
+  if !g.thread_bindings.is_empty() {
+    let old_bindings = std::mem::take(&mut g.thread_bindings);
+    for (k, v) in old_bindings {
+      if let Some(old_id) = k.strip_prefix("muse:") {
+        if let Some(new_id) = remapped.get(old_id) {
+          g.thread_bindings.insert(format!("muse:{new_id}"), v);
+          continue;
+        }
+      }
+      g.thread_bindings.insert(k, v);
+    }
+  }
+}
+
+fn safe_profile_dir(user_data_dir: &std::path::Path, account_id: &str) -> Result<PathBuf, String> {
+  if !is_safe_account_id(account_id) {
+    return Err("无效的账号 ID".into());
+  }
+  let profiles_root = user_data_dir.join("profiles");
+  let _ = fs::create_dir_all(&profiles_root);
+  let target = profiles_root.join(account_id);
+  if target.parent() != Some(profiles_root.as_path()) {
+    return Err("账号数据目录路径越界".into());
+  }
+  Ok(target)
+}
+
+fn is_safe_external_http_url(raw: &str) -> bool {
+  url::Url::parse(raw.trim())
+    .ok()
+    .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().map(|h| !h.is_empty()).unwrap_or(false))
+    .unwrap_or(false)
+}
+
+impl AppManager {
+  pub fn new(app_version: &str) -> Self {
+    let base = dirs::data_dir()
+      .unwrap_or_else(|| PathBuf::from("."))
+      .join("MuseSwitcher");
+    let skills_dir = base.join("skills");
+    let _ = fs::create_dir_all(&skills_dir);
+    let store_path = base.join("muse-switcher-store.json");
+    let store = load_store(&store_path);
+    let usage_tracker = Arc::new(crate::usage::UsageTracker::new(&base));
+    let muse_code_proxy = Arc::new(crate::muse_code_proxy::MuseCodeProxyServer::new(
+      Arc::clone(&usage_tracker),
+    ));
+    let active_account_id = store
+      .last_active_account_id
+      .clone()
+      .filter(|id| store.accounts.iter().any(|a| &a.id == id))
+      .or_else(|| store.accounts.first().map(|a| a.id.clone()));
+    let active_group_id = store.group_chats.first().map(|g| g.id.clone());
+
+    let minimize_to_tray_flag = AtomicBool::new(store.settings.minimize_to_tray);
+    Self {
+      relay_vault_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+      usage_tracker,
+      muse_code_proxy,
+      minimize_to_tray_flag,
+      inner: Mutex::new(InnerState {
+        user_data_dir: base,
+        store_path,
+        skills_dir,
+        store,
+        active_section: "accounts".into(),
+        active_account_id,
+        active_group_id,
+        modal_open: false,
+        sidebar_collapsed: false,
+        mini_mode: false,
+        measured_layout: None,
+        pre_mini_size: None,
+        split_secondary_account_id: None,
+        split_ratio: 0.5,
+        active_zoom: HashMap::new(),
+        notice: None,
+        update_state: UpdateState::initial(app_version),
+        warm_pool: HashMap::new(),
+        account_errors: HashMap::new(),
+        account_bot_states: HashMap::new(),
+        syncing_account_ids: HashSet::new(),
+        typed_email_hints: HashMap::new(),
+        busy_members: HashSet::new(),
+        in_flight_group_counts: HashMap::new(),
+        active_member_turns: HashSet::new(),
+        group_run_gen: HashMap::new(),
+        group_cancel_flags: HashMap::new(),
+        cooldown_until_ms: HashMap::new(),
+        last_assigned_ms: HashMap::new(),
+        sticky_channel_account: HashMap::new(),
+        group_context_synced: HashMap::new(),
+        downloads: Vec::new(),
+        pending_dl_by_url: HashMap::new(),
+        relay_state: RelayState::idle(17420),
+        relay_vault_status: RelayVaultStatus::default(),
+        relay_vault_cooldowns: HashMap::new(),
+        relay_vault_latched_accounts: HashSet::new(),
+        dispatched_emergency_files: VecDeque::new(),
+        relay_vault_last_scan_ms: 0,
+        proxy_relays: HashMap::new(),
+      }),
+    }
+  }
+
+  pub fn minimize_to_tray_enabled_fast(&self) -> bool {
+    self.minimize_to_tray_flag.load(Ordering::Relaxed)
+  }
+
+  fn make_snapshot_locked(
+    &self,
+    st: &InnerState,
+  ) -> ManagerSnapshot {
+    let adapters = merge_site_adapters(&st.store.site_adapter_overrides);
+    let ov_json = if st.store.site_adapter_overrides.is_empty() {
+      String::new()
+    } else {
+      serde_json::to_string_pretty(&st.store.site_adapter_overrides).unwrap_or_default()
+    };
+    ManagerSnapshot {
+      platform: if cfg!(windows) { "win32" } else { "darwin" }.into(),
+      app_version: st.update_state.current_version.clone(),
+      active_section: st.active_section.clone(),
+      accounts: st.store.accounts.clone(),
+      active_account_id: st.active_account_id.clone(),
+      warm_account_ids: st
+        .warm_pool
+        .iter()
+        .filter(|(k, e)| e.ready || Some((*k).clone()) == st.active_account_id)
+        .map(|(k, _)| k.clone())
+        .collect(),
+      account_errors: st
+        .account_errors
+        .iter()
+        .map(|(k, v)| AccountPageError {
+          account_id: k.clone(),
+          message: v.clone(),
+        })
+        .collect(),
+      account_bot_states: st
+        .account_bot_states
+        .iter()
+        .map(|(k, v)| AccountBotState {
+          account_id: k.clone(),
+          status: v.clone(),
+        })
+        .collect(),
+      syncing_account_ids: st.syncing_account_ids.iter().cloned().collect(),
+      group_chats: st.store.group_chats.clone(),
+      active_group_id: st.active_group_id.clone(),
+      external_agents: st.store.external_agents.clone(),
+      muse_code_providers: st.store.muse_code_providers.clone(),
+      muse_code_status: Some(muse_code::read_status(
+        &st.store.muse_code_providers,
+        st.store.active_muse_code_provider_id.as_deref(),
+        Some(self.muse_code_proxy.status()),
+      )),
+      usage_ledger: Some(self.usage_tracker.snapshot()),
+      skills: st.store.skills.clone(),
+      plugins: st.store.plugins.clone(),
+      quick_prompts: st.store.quick_prompts.clone(),
+      site_adapters: SiteAdaptersSnapshot {
+        adapters,
+        has_overrides: !st.store.site_adapter_overrides.is_empty(),
+        override_json: ov_json,
+      },
+      settings: st.store.settings.clone(),
+      global_shortcut_active: false,
+      global_shortcut_error: None,
+      notice: st.notice.clone(),
+      user_data_dir: st.user_data_dir.to_string_lossy().to_string(),
+      skills_dir: st.skills_dir.to_string_lossy().to_string(),
+      update_state: st.update_state.clone(),
+      downloads: st.downloads.clone(),
+      relay_state: st.relay_state.clone(),
+      relay_vault_status: Some(st.relay_vault_status.clone()),
+    }
+  }
+
+  fn emit_snapshot_value(app: &AppHandle, snap: &ManagerSnapshot) {
+    if let Some(mgr_wv) = app.get_webview("manager") {
+      if let Ok(json) = serde_json::to_string(snap) {
+        let js = format!("window.__museOnSnapshot && window.__museOnSnapshot({json});");
+        let _ = mgr_wv.eval(&js);
+      }
+    }
+  }
+
+  async fn emit_snapshot(&self, app: &AppHandle) -> ManagerSnapshot {
+    let snap = {
+      let st = self.inner.lock().await;
+      self.make_snapshot_locked(&st)
+    };
+    Self::emit_snapshot_value(app, &snap);
+    snap
+  }
+
+  async fn persist_and_emit(&self, app: &AppHandle) -> ManagerSnapshot {
+    let snap = {
+      let st = self.inner.lock().await;
+      save_store_atomic(&st.store, &st.store_path);
+      self.make_snapshot_locked(&st)
+    };
+    Self::emit_snapshot_value(app, &snap);
+    snap
+  }
+
+  fn stage_bounds_for_window(
+    app: &AppHandle,
+    sidebar_collapsed: bool,
+    mini_mode: bool,
+    measured: Option<MeasuredStageLayout>,
+  ) -> (f64, f64, f64, f64) {
+    let (win_w, win_h) = app
+      .get_window("main")
+      .and_then(|w| {
+        let sz = w.inner_size().ok()?;
+        let sf = w.scale_factor().ok().unwrap_or(1.0).max(0.5);
+        Some(((sz.width as f64) / sf, (sz.height as f64) / sf))
+      })
+      .unwrap_or((1360.0, 880.0));
+    // Prefer what the manager UI actually rendered; the constants are only
+    // right at 100% text size with no page zoom. Measured CSS values convert
+    // through the viewport they came from, clamped so a bogus report can't
+    // push the stage off-window.
+    let (fx, fy) = measured
+      .map(|m| {
+        (
+          (win_w / m.viewport_width).clamp(0.5, 2.5),
+          (win_h / m.viewport_height).clamp(0.5, 2.5),
+        )
+      })
+      .unwrap_or((1.0, 1.0));
+    let left_w = if sidebar_collapsed || mini_mode {
+      0.0
+    } else {
+      measured
+        .and_then(|m| m.sidebar_width)
+        .map(|v| (v * fx).clamp(120.0, (win_w - 200.0).max(120.0)))
+        .unwrap_or(SIDEBAR_WIDTH)
+    };
+    let top_inset = if mini_mode {
+      measured
+        .and_then(|m| m.top_bar_height)
+        .map(|v| (v * fy).clamp(20.0, 160.0))
+        .unwrap_or(TOP_BAR_HEIGHT)
+    } else {
+      measured
+        .and_then(|m| m.stage_top)
+        .map(|v| (v * fy).clamp(40.0, (win_h - 200.0).max(40.0)))
+        .unwrap_or(TOP_BAR_HEIGHT + ACCOUNT_SUBBAR_HEIGHT)
+    };
+    let w = (win_w - left_w).max(200.0);
+    let h = (win_h - top_inset).max(200.0);
+    (left_w, top_inset, w, h)
+  }
+
+  fn apply_layout_locked(app: &AppHandle, st: &mut InnerState) {
+    let (win_w, win_h) = app
+      .get_window("main")
+      .and_then(|w| {
+        let sz = w.inner_size().ok()?;
+        let sf = w.scale_factor().ok().unwrap_or(1.0).max(0.5);
+        Some(((sz.width as f64) / sf, (sz.height as f64) / sf))
+      })
+      .unwrap_or((1360.0, 880.0));
+
+    if let Some(mgr_wv) = app.get_webview("manager") {
+      let _ = mgr_wv.set_bounds(tauri::Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(win_w, win_h).into(),
+      });
+    }
+
+    let show_stage =
+      st.active_section == "accounts" && !st.modal_open && st.active_account_id.is_some();
+    let (left_w, top_inset, stage_w, stage_h) =
+      Self::stage_bounds_for_window(app, st.sidebar_collapsed, st.mini_mode, st.measured_layout);
+    let split_active = show_stage
+      && !st.mini_mode
+      && st.split_secondary_account_id.as_deref().is_some_and(|sid| {
+        st.active_account_id.as_deref() != Some(sid)
+          && st.store.accounts.iter().any(|a| a.id == sid)
+      });
+
+    let (pane_top, pane_h, left_pane_w, right_pane_x, right_pane_w) = if split_active {
+      // The split header renders in the same scaled UI; scale its height by
+      // the same factor the measured top inset implies.
+      let split_header_h =
+        SPLIT_HEADER_HEIGHT * (top_inset / (TOP_BAR_HEIGHT + ACCOUNT_SUBBAR_HEIGHT)).clamp(0.5, 2.5);
+      let pt = top_inset + split_header_h;
+      let ph = (stage_h - split_header_h).max(160.0);
+      let usable_w = (stage_w - SPLIT_DIVIDER_WIDTH).max(240.0);
+      let lw = (usable_w * st.split_ratio.clamp(0.28, 0.72)).round();
+      let rw = (usable_w - lw).max(120.0);
+      (pt, ph, lw, left_w + lw + SPLIT_DIVIDER_WIDTH, rw)
+    } else {
+      (top_inset, stage_h, stage_w, left_w, stage_w)
+    };
+
+    for (acc_id, entry) in st.warm_pool.iter_mut() {
+      let is_primary = show_stage && st.active_account_id.as_deref() == Some(acc_id.as_str());
+      let is_secondary =
+        split_active && st.split_secondary_account_id.as_deref() == Some(acc_id.as_str());
+      let should_show = is_primary || is_secondary;
+      let Some(wv) = app.get_webview(&entry.webview_label) else {
+        continue;
+      };
+      if should_show {
+        let became_fg = !entry.is_foreground;
+        let (bx, bw) = if is_secondary {
+          (right_pane_x, right_pane_w)
+        } else {
+          (left_w, left_pane_w)
+        };
+        let _ = wv.set_bounds(tauri::Rect {
+          position: LogicalPosition::new(bx, pane_top).into(),
+          size: LogicalSize::new(bw, pane_h).into(),
+        });
+        let _ = wv.show();
+        entry.is_foreground = true;
+        let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+        if became_fg && entry.ready {
+          let _ = wv.eval(muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
+        }
+      } else {
+        entry.is_foreground = false;
+        let _ = wv.hide();
+        let is_group_working = st.busy_members.contains(&format!("muse:{acc_id}"));
+        if !is_group_working && st.store.settings.pause_background_connections {
+          let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(true);");
+        }
+      }
+    }
+  }
+
+  pub async fn recompute_bounds(&self, app: &AppHandle) {
+    let mut st = self.inner.lock().await;
+    Self::apply_layout_locked(app, &mut st);
+  }
+
+  async fn eval_json(wv: &tauri::Webview, js: &str) -> Option<Value> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let cell = Arc::new(std::sync::Mutex::new(Some(tx)));
+    let inner = Arc::clone(&cell);
+    wv.eval_with_callback(js, move |raw| {
+      if let Some(sender) = inner.lock().unwrap().take() {
+        let _ = sender.send(raw);
+      }
+    })
+    .ok()?;
+    let raw = tokio::time::timeout(Duration::from_millis(5000), rx)
+      .await
+      .ok()?
+      .ok()?;
+    if let Ok(inner_str) = serde_json::from_str::<String>(&raw) {
+      if let Ok(v) = serde_json::from_str::<Value>(&inner_str) {
+        return Some(v);
+      }
+    }
+    serde_json::from_str::<Value>(&raw).ok()
+  }
+
+  fn unique_downloads_dest(suggested: &str) -> PathBuf {
+    let dl_dir = dirs::download_dir().unwrap_or_else(|| std::env::temp_dir());
+    let _ = fs::create_dir_all(&dl_dir);
+    let base_name = std::path::Path::new(suggested.trim())
+      .file_name()
+      .and_then(|s| s.to_str())
+      .unwrap_or("");
+    let raw_clean: String = base_name
+      .chars()
+      .filter(|c| !c.is_control())
+      .map(|c| match c {
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        _ => c,
+      })
+      .collect();
+    let clean = raw_clean.trim_start_matches('.').trim().to_string();
+    let safe = if clean.is_empty() || clean == "." || clean == ".." {
+      format!("muse-file-{}", now_ms())
+    } else {
+      clean
+    };
+    let mut candidate = dl_dir.join(&safe);
+    if !candidate.exists() {
+      return candidate;
+    }
+    let stem = candidate
+      .file_stem()
+      .and_then(|s| s.to_str())
+      .unwrap_or("muse-file")
+      .to_string();
+    let ext = candidate
+      .extension()
+      .and_then(|s| s.to_str())
+      .map(|s| s.to_string());
+    for n in 1..999 {
+      let name = match &ext {
+        Some(e) => format!("{stem} ({n}).{e}"),
+        None => format!("{stem} ({n})"),
+      };
+      candidate = dl_dir.join(name);
+      if !candidate.exists() {
+        return candidate;
+      }
+    }
+    let ts_name = match &ext {
+      Some(e) => format!("{stem}-{}.{e}", now_ms()),
+      None => format!("{stem}-{}", now_ms()),
+    };
+    dl_dir.join(ts_name)
+  }
+
+  fn normalized_proxy_key(acc: &MuseAccountRecord) -> String {
+    acc
+      .proxy_url
+      .as_deref()
+      .unwrap_or("")
+      .trim()
+      .to_lowercase()
+  }
+
+  fn effective_warm_limit(st: &InnerState) -> usize {
+    if st.store.settings.isolate_same_proxy_keep_alive {
+      return 1;
+    }
+    st.store.settings.same_proxy_warm_limit.clamp(1, MAX_WARM_VIEWS as i32) as usize
+  }
+
+  fn reclaim_idle_background_views_locked(
+    app: &AppHandle,
+    st: &mut InnerState,
+    force_all: bool,
+  ) -> usize {
+    if !force_all && !st.store.settings.pause_background_connections {
+      return 0;
+    }
+    let now = now_ms();
+    let threshold_ms: i64 = if force_all { 0 } else { 4 * 60 * 1000 };
+    let to_evict: Vec<String> = st
+      .warm_pool
+      .iter()
+      .filter(|(acc_id, entry)| {
+        if st.active_account_id.as_deref() == Some(acc_id.as_str()) {
+          return false;
+        }
+        if st.split_secondary_account_id.as_deref() == Some(acc_id.as_str()) {
+          return false;
+        }
+        if entry.is_foreground {
+          return false;
+        }
+        if st.busy_members.contains(&format!("muse:{acc_id}")) {
+          return false;
+        }
+        if st.syncing_account_ids.contains(*acc_id) {
+          return false;
+        }
+        if !force_all {
+          if let Some(bot) = st.account_bot_states.get(*acc_id) {
+            if bot == "working" || bot == "needs_auth" {
+              return false;
+            }
+          }
+        }
+        force_all || (now - entry.last_used_ms >= threshold_ms)
+      })
+      .map(|(k, _)| k.clone())
+      .collect();
+    let count = to_evict.len();
+    for id in to_evict {
+      if let Some(rem) = st.warm_pool.remove(&id) {
+        if let Some(wv) = app.get_webview(&rem.webview_label) {
+          let _ = wv.close();
+        }
+      }
+    }
+    count
+  }
+
+  fn release_same_proxy_peers_locked(
+    app: &AppHandle,
+    st: &mut InnerState,
+    target_id: &str,
+    reserving: bool,
+  ) {
+    let Some(target) = st.store.accounts.iter().find(|a| a.id == target_id).cloned() else {
+      return;
+    };
+    let limit = Self::effective_warm_limit(st);
+    let tp = Self::normalized_proxy_key(&target);
+    let extra = if reserving && !st.warm_pool.contains_key(target_id) {
+      1
+    } else {
+      0
+    };
+    loop {
+      let same_group: Vec<String> = st
+        .warm_pool
+        .keys()
+        .filter(|id| {
+          st.store
+            .accounts
+            .iter()
+            .find(|a| &a.id == *id)
+            .map(Self::normalized_proxy_key)
+            .unwrap_or_default()
+            == tp
+        })
+        .cloned()
+        .collect();
+      if same_group.len() + extra <= limit {
+        break;
+      }
+      let victim = same_group
+        .into_iter()
+        .filter(|id| {
+          id != target_id
+            && st.active_account_id.as_deref() != Some(id.as_str())
+            && !st.busy_members.contains(&format!("muse:{id}"))
+        })
+        .min_by_key(|id| st.warm_pool.get(id).map(|e| e.last_used_ms).unwrap_or(0));
+      let Some(vid) = victim else { break };
+      if let Some(removed) = st.warm_pool.remove(&vid) {
+        if let Some(wv) = app.get_webview(&removed.webview_label) {
+          let _ = wv.close();
+        }
+      }
+    }
+  }
+
+  async fn ensure_account_view(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_id: &str,
+    foreground: bool,
+  ) -> Result<String, String> {
+    let (existing_label, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout) = {
+      let mut st = self.inner.lock().await;
+      let acc = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| "账号不存在".to_string())?;
+      if let Some(entry) = st.warm_pool.get_mut(account_id) {
+        entry.last_used_ms = now_ms();
+        let lbl = entry.webview_label.clone();
+        if foreground {
+          Self::apply_layout_locked(app, &mut st);
+        }
+        return Ok(lbl);
+      }
+      Self::release_same_proxy_peers_locked(app, &mut st, account_id, true);
+      while st.warm_pool.len() >= MAX_WARM_VIEWS {
+        let victim = st
+          .warm_pool
+          .iter()
+          .filter(|(k, _)| {
+            k.as_str() != account_id
+              && st.active_account_id.as_deref() != Some(k.as_str())
+              && st.split_secondary_account_id.as_deref() != Some(k.as_str())
+              && !st.busy_members.contains(&format!("muse:{k}"))
+          })
+          .min_by_key(|(_, e)| e.last_used_ms)
+          .map(|(k, _)| k.clone());
+        let Some(vid) = victim else { break };
+        if let Some(rem) = st.warm_pool.remove(&vid) {
+          if let Some(wv) = app.get_webview(&rem.webview_label) {
+            let _ = wv.close();
+          }
+        }
+      }
+      let prof = safe_profile_dir(&st.user_data_dir, &acc.id)?;
+      let _ = fs::create_dir_all(&prof);
+      (None::<String>, acc, prof, st.sidebar_collapsed, st.mini_mode, st.measured_layout)
+    };
+    let _ = existing_label;
+
+    let label = format!("acc-{}", acc.id);
+    let main_win = app
+      .get_window("main")
+      .ok_or_else(|| "主窗口不存在".to_string())?;
+    let (left_w, top_inset, stage_w, stage_h) =
+      Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode, measured_layout);
+
+    let url = Url::parse("https://muse.ai/").unwrap();
+    let mut builder = tauri::webview::WebviewBuilder::new(
+      label.clone(),
+      tauri::WebviewUrl::External(url),
+    )
+    .data_directory(profile_dir)
+    .focused(foreground)
+    .additional_browser_args("--disable-popup-blocking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection")
+    .on_new_window(|url, _features| {
+      let scheme = url.scheme();
+      if scheme == "https" || scheme == "http" || scheme == "about" {
+        tauri::webview::NewWindowResponse::Allow
+      } else {
+        tauri::webview::NewWindowResponse::Deny
+      }
+    })
+    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
+    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
+    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
+    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
+
+    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+    }
+    if let Some(px) = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+      // Authenticated SOCKS5/HTTP proxies cannot be used by WebView2
+      // directly; route them through a loopback no-auth relay that
+      // performs upstream authentication (see proxy_relay.rs).
+      let effective = match parse_authenticated_upstream(px) {
+        Some(upstream) => {
+          let key = px.trim().to_string();
+          // Reuse the account's relay port across proxy changes:
+          // swapping the upstream in place keeps the WebView2 proxy
+          // URL identical, so the saved change applies on webview
+          // recreate without restarting the app.
+          let existing = {
+            let mut st = self.inner.lock().await;
+            match st.proxy_relays.get_mut(&acc.id) {
+              Some(relay) => {
+                if relay.key != key {
+                  relay.swap_upstream(upstream.clone(), key.clone());
+                }
+                Some(relay.port)
+              }
+              None => None,
+            }
+          };
+          match existing {
+            Some(port) => Some(format!("socks5://127.0.0.1:{port}")),
+            None => match ProxyRelay::start(upstream, key).await {
+              Ok(relay) => {
+                let port = relay.port;
+                let mut st = self.inner.lock().await;
+                if let Some(old) = st.proxy_relays.insert(acc.id.clone(), relay) {
+                  old.stop();
+                }
+                Some(format!("socks5://127.0.0.1:{port}"))
+              }
+              Err(_) => None,
+            },
+          }
+        }
+        None => Some(px.trim().to_string()),
+      };
+      if let Some(eff) = effective {
+        if let Ok(parsed_px) = Url::parse(&eff) {
+          builder = builder.proxy_url(parsed_px);
+        }
+      }
+    }
+
+    let mgr_dl = Arc::clone(self);
+    let app_dl = app.clone();
+    builder = builder.on_download(move |_wv, event| {
+      mgr_dl.handle_download_event(&app_dl, event)
+    });
+
+    let mgr_load = Arc::clone(self);
+    let app_load = app.clone();
+    let acc_id_load = acc.id.clone();
+    builder = builder.on_page_load(move |_wv, payload| {
+      if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+        let mgr_c = Arc::clone(&mgr_load);
+        let app_c = app_load.clone();
+        let aid = acc_id_load.clone();
+        tauri::async_runtime::spawn(async move {
+          {
+            let mut st = mgr_c.inner.lock().await;
+            if let Some(e) = st.warm_pool.get_mut(&aid) {
+              e.ready = true;
+            }
+          }
+          mgr_c.sync_plugins_to_account(&app_c, &aid).await;
+          mgr_c.probe_account_view(&app_c, &aid).await;
+        });
+      }
+    });
+
+    let wv = main_win
+      .add_child(
+        builder,
+        LogicalPosition::new(left_w, top_inset),
+        LogicalSize::new(stage_w, stage_h),
+      )
+      .map_err(|e| format!("创建账号视图失败：{e}"))?;
+
+    if !foreground {
+      let _ = wv.hide();
+    }
+
+    {
+      let mut st = self.inner.lock().await;
+      st.warm_pool.insert(
+        acc.id.clone(),
+        WarmEntry {
+          account_id: acc.id.clone(),
+          webview_label: label.clone(),
+          ready: false,
+          is_foreground: foreground,
+          last_used_ms: now_ms(),
+        },
+      );
+      Self::apply_layout_locked(app, &mut st);
+    }
+    self.emit_snapshot(app).await;
+    Ok(label)
+  }
+
+  fn handle_download_event(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    event: tauri::webview::DownloadEvent<'_>,
+  ) -> bool {
+    match event {
+      tauri::webview::DownloadEvent::Requested { url, destination } => {
+        let suggested = destination
+          .file_name()
+          .and_then(|n| n.to_str())
+          .map(|s| s.to_string())
+          .or_else(|| {
+            url
+              .path_segments()
+              .and_then(|s| s.last())
+              .filter(|s| !s.is_empty())
+              .map(|s| s.to_string())
+          })
+          .unwrap_or_else(|| format!("muse-file-{}", now_ms()));
+        let dest = Self::unique_downloads_dest(&suggested);
+        *destination = dest.clone();
+        let dl_id = uuid::Uuid::new_v4().to_string();
+        let url_key = url.as_str().to_string();
+        let fname = dest
+          .file_name()
+          .and_then(|n| n.to_str())
+          .unwrap_or("file")
+          .to_string();
+        let path_str = dest.to_string_lossy().to_string();
+
+        let mgr = Arc::clone(self);
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+          {
+            let mut st = mgr.inner.lock().await;
+            st.pending_dl_by_url
+              .entry(url_key)
+              .or_default()
+              .push_back((dl_id.clone(), dest.clone()));
+            st.downloads.insert(
+              0,
+              DownloadItemRecord {
+                id: dl_id.clone(),
+                filename: fname,
+                path: path_str,
+                received_bytes: 0,
+                total_bytes: 0,
+                status: "downloading".into(),
+                error: None,
+                updated_at_ms: now_ms(),
+              },
+            );
+            if st.downloads.len() > 12 {
+              st.downloads.truncate(12);
+            }
+          }
+          mgr.emit_snapshot(&app_c).await;
+          // Poll on-disk file growth every 180ms while downloading so Telegram-style pill updates live!
+          loop {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let mut changed = false;
+            let still_active = {
+              let mut st = mgr.inner.lock().await;
+              if let Some(item) = st.downloads.iter_mut().find(|d| d.id == dl_id) {
+                if item.status != "downloading" {
+                  false
+                } else {
+                  if let Ok(meta) = fs::metadata(&item.path) {
+                    let sz = meta.len() as i64;
+                    if sz != item.received_bytes {
+                      item.received_bytes = sz;
+                      item.updated_at_ms = now_ms();
+                      changed = true;
+                    }
+                  }
+                  true
+                }
+              } else {
+                false
+              }
+            };
+            if changed {
+              mgr.emit_snapshot(&app_c).await;
+            }
+            if !still_active {
+              break;
+            }
+          }
+        });
+        true
+      }
+      tauri::webview::DownloadEvent::Finished { url, path, success } => {
+        let url_key = url.as_str().to_string();
+        let mgr = Arc::clone(self);
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+          {
+            let mut st = mgr.inner.lock().await;
+            let popped = st
+              .pending_dl_by_url
+              .get_mut(&url_key)
+              .and_then(VecDeque::pop_front);
+            if let Some((dl_id, planned)) = popped {
+              let final_path = path.unwrap_or(planned);
+              let final_size = fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
+              if let Some(item) = st.downloads.iter_mut().find(|d| d.id == dl_id) {
+                item.path = final_path.to_string_lossy().to_string();
+                if success {
+                  item.status = "done".into();
+                  item.received_bytes = final_size.max(item.received_bytes);
+                  item.total_bytes = final_size.max(item.total_bytes);
+                  item.error = None;
+                } else if item.status != "canceled" {
+                  item.status = "error".into();
+                  item.error = Some("下载未完成".into());
+                }
+                item.updated_at_ms = now_ms();
+              }
+            }
+          }
+          mgr.emit_snapshot(&app_c).await;
+        });
+        true
+      }
+      _ => true,
+    }
+  }
+
+  async fn sync_plugins_to_account(&self, app: &AppHandle, account_id: &str) {
+    let (label, js) = {
+      let st = self.inner.lock().await;
+      let Some(entry) = st.warm_pool.get(account_id) else {
+        return;
+      };
+      let auto_pl = st.store.plugins.iter().find(|p| p.id == "builtin-auto-approve");
+      let auto_enabled =
+        st.store.settings.auto_approve || auto_pl.map(|p| p.enabled).unwrap_or(false);
+      let prefer_single_allow = auto_pl
+        .and_then(|p| p.config.get("preferSingleAllow"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+      let allow_all_permissions = auto_pl
+        .and_then(|p| p.config.get("allowAllPermissions"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let cooldown_ms = auto_pl
+        .and_then(|p| p.config.get("cooldownMs"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4000);
+      let extra_danger = auto_pl
+        .and_then(|p| p.config.get("extraDangerKeywords"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      let slash_enabled = st
+        .store
+        .plugins
+        .iter()
+        .find(|p| p.id == "builtin-quick-skill-palette")
+        .map(|p| p.enabled)
+        .unwrap_or(true);
+      let mut slash_items: Vec<PluginSlashCommand> = Vec::new();
+      if slash_enabled {
+        for sk in &st.store.skills {
+          if sk.enabled && sk.scope != "group_chat" {
+            slash_items.push(PluginSlashCommand {
+              command: sk.slug.clone(),
+              title: sk.name.clone(),
+              description: sk.description.clone(),
+              template: sk.content.clone(),
+            });
+          }
+        }
+        for pl in &st.store.plugins {
+          if pl.enabled {
+            if let Some(cmds) = &pl.slash_commands {
+              slash_items.extend(cmds.clone());
+            }
+          }
+        }
+      }
+      let css_blocks: String = st
+        .store
+        .plugins
+        .iter()
+        .filter(|p| p.enabled)
+        .filter_map(|p| p.custom_css.as_deref())
+        .filter(|c| !c.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+      let js = format!(
+        "(() => {{ window.__museAutoApprove = {}; window.__museAutoApprovePreferAlways = {}; window.__museAutoApproveAllPermissions = {}; window.__museAutoApproveCooldownMs = {}; window.__museAutoApproveExtraDanger = {}; window.__museSlashEnabled = {}; window.__museSlashItems = {}; let st = document.getElementById('__muse_plugin_css__'); if (!st) {{ st = document.createElement('style'); st.id = '__muse_plugin_css__'; (document.head || document.documentElement).appendChild(st); }} st.textContent = {}; }})();",
+        if auto_enabled { "true" } else { "false" },
+        if prefer_single_allow { "false" } else { "true" },
+        if allow_all_permissions { "true" } else { "false" },
+        cooldown_ms,
+        serde_json::to_string(extra_danger).unwrap_or_else(|_| "\"\"".into()),
+        if slash_enabled { "true" } else { "false" },
+        serde_json::to_string(&slash_items).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&css_blocks).unwrap_or_else(|_| "\"\"".into()),
+      );
+      (entry.webview_label.clone(), js)
+    };
+    if let Some(wv) = app.get_webview(&label) {
+      let _ = wv.eval(&js);
+    }
+  }
+
+  async fn sync_plugins_to_all(&self, app: &AppHandle) {
+    let ids: Vec<String> = self.inner.lock().await.warm_pool.keys().cloned().collect();
+    for id in ids {
+      self.sync_plugins_to_account(app, &id).await;
+    }
+  }
+
+  pub async fn probe_account_view(self: &Arc<Self>, app: &AppHandle, account_id: &str) {
+    let label = {
+      let st = self.inner.lock().await;
+      match st.warm_pool.get(account_id) {
+        Some(e) => e.webview_label.clone(),
+        None => return,
+      }
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return;
+    };
+    let Some(obj) = Self::eval_json(&wv, muse_scripts::IDENTITY_PROBE_JS).await else {
+      return;
+    };
+
+    let mut changed = false;
+    let mut quota_changed = false;
+    {
+      let mut st = self.inner.lock().await;
+      let Some(idx) = st.store.accounts.iter().position(|a| a.id == account_id) else {
+        return;
+      };
+      if let Some(typed) = obj.get("typed").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        st.typed_email_hints.insert(account_id.into(), typed.into());
+      }
+      if let Some(pe) = obj.get("pageError").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if st.account_errors.get(account_id).map(String::as_str) != Some(pe) {
+          st.account_errors.insert(account_id.into(), pe.into());
+          changed = true;
+        }
+      } else if st.account_errors.remove(account_id).is_some() {
+        changed = true;
+      }
+
+      let bot_status = obj
+        .get("botStatus")
+        .and_then(|v| v.as_str())
+        .unwrap_or("idle");
+      if st.account_bot_states.get(account_id).map(String::as_str) != Some(bot_status) {
+        st.account_bot_states.insert(account_id.into(), bot_status.into());
+        changed = true;
+      }
+
+      if obj.get("loggedOut").and_then(|v| v.as_bool()) == Some(true) {
+        if st.store.accounts[idx].auth_state != "logged_out" {
+          st.store.accounts[idx].auth_state = "logged_out".into();
+          changed = true;
+        }
+      } else if obj.get("auth").and_then(|v| v.as_bool()) == Some(true) {
+        if st.store.accounts[idx].auth_state != "authenticated" {
+          st.store.accounts[idx].auth_state = "authenticated".into();
+          changed = true;
+        }
+      }
+
+      let email_auth = obj.get("emailAuthoritative").and_then(|v| v.as_bool()) == Some(true);
+      let typed = if obj.get("auth").and_then(|v| v.as_bool()) == Some(true) {
+        st.typed_email_hints.get(account_id).cloned()
+      } else {
+        None
+      };
+      let detected_email = obj
+        .get("email")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| typed.clone());
+      if let Some(email) = detected_email {
+        let is_authoritative = email_auth || (typed.as_deref() == Some(email.as_str()));
+        let can_update = st.store.accounts[idx].email.is_none()
+          || (is_authoritative && !st.store.accounts[idx].email_locked);
+        if can_update && st.store.accounts[idx].email.as_deref() != Some(email.as_str()) {
+          st.store.accounts[idx].email = Some(email.clone());
+          if st.store.accounts[idx].auto_alias
+            || st.store.accounts[idx].alias.starts_with("待登录账号")
+            || st.store.accounts[idx].alias.starts_with("Muse 账号")
+          {
+            st.store.accounts[idx].alias = email;
+            st.store.accounts[idx].auto_alias = true;
+          }
+          changed = true;
+        }
+      }
+
+      if let Some(dn) = obj.get("displayName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if st.store.accounts[idx].display_name.as_deref() != Some(dn) {
+          st.store.accounts[idx].display_name = Some(dn.into());
+          changed = true;
+        }
+      }
+      if let Some(av) = obj.get("avatar").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if st.store.accounts[idx].avatar_url.as_deref() != Some(av) {
+          st.store.accounts[idx].avatar_url = Some(av.into());
+          changed = true;
+        }
+      }
+      if let Some(qd_val) = obj.get("quotaDetail").filter(|v| !v.is_null()) {
+        if let Ok(qd) = serde_json::from_value::<QuotaDetail>(qd_val.clone()) {
+          if st.store.accounts[idx].quota_detail.as_ref() != Some(&qd) {
+            if let Some(used_pct) = qd.plan_used_percent {
+              let alias = st.store.accounts[idx].alias.clone();
+              self.usage_tracker.record_muse_quota(account_id, &alias, used_pct as i64);
+            }
+            st.store.accounts[idx].quota_text = obj
+              .get("quotaText")
+              .and_then(|v| v.as_str())
+              .map(String::from)
+              .or_else(|| Some(qd.plan_value.clone()));
+            st.store.accounts[idx].quota_percent =
+              obj.get("quotaPct").and_then(|v| v.as_i64()).map(|n| n as i32);
+            st.store.accounts[idx].quota_detail = Some(qd);
+            st.store.accounts[idx].last_synced_at_ms = Some(now_ms());
+            changed = true;
+            quota_changed = true;
+          }
+        }
+      }
+    }
+    if changed {
+      self.persist_and_emit(app).await;
+    }
+    if quota_changed {
+      let acc_opt = {
+        let st = self.inner.lock().await;
+        st.store.accounts.iter().find(|a| a.id == account_id).cloned()
+      };
+      if let Some(acc) = acc_opt {
+        tauri::async_runtime::spawn(self.maybe_auto_relay_for_account(app.clone(), acc));
+      }
+    }
+  }
+
+  pub async fn probe_background_bot_status(&self, app: &AppHandle, account_id: &str) {
+    let label = {
+      let st = self.inner.lock().await;
+      match st.warm_pool.get(account_id) {
+        Some(e) if e.ready => e.webview_label.clone(),
+        _ => return,
+      }
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return;
+    };
+    let Some(val) = Self::eval_json(&wv, muse_scripts::LIGHT_BOT_STATUS_PROBE_JS).await else {
+      return;
+    };
+    let Some(status) = val.as_str() else { return };
+    let changed = {
+      let mut st = self.inner.lock().await;
+      if st.account_bot_states.get(account_id).map(String::as_str) != Some(status) {
+        st.account_bot_states.insert(account_id.into(), status.into());
+        true
+      } else {
+        false
+      }
+    };
+    if changed {
+      self.emit_snapshot(app).await;
+    }
+  }
+
+  pub async fn configure_muse_code_proxy(self: &Arc<Self>, app: &AppHandle) {
+    let (enabled, port, active_rec) = {
+      let st = self.inner.lock().await;
+      let rec = st
+        .store
+        .active_muse_code_provider_id
+        .as_deref()
+        .and_then(|aid| st.store.muse_code_providers.iter().find(|p| p.id == aid))
+        .cloned();
+      (st.store.muse_code_proxy_enabled, st.store.muse_code_proxy_port, rec)
+    };
+    let mgr_cb = Arc::clone(self);
+    let app_cb = app.clone();
+    let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+      let m = Arc::clone(&mgr_cb);
+      let a = app_cb.clone();
+      tauri::async_runtime::spawn(async move {
+        let snap = {
+          let st = m.inner.lock().await;
+          m.make_snapshot_locked(&st)
+        };
+        Self::emit_snapshot_value(&a, &snap);
+      });
+    });
+    self
+      .muse_code_proxy
+      .configure(enabled, port, active_rec, Some(on_update));
+  }
+
+  pub async fn run_startup_tasks(self: &Arc<Self>, app: &AppHandle) {
+    let (active, relay_cfg) = {
+      let st = self.inner.lock().await;
+      (st.active_account_id.clone(), st.store.settings.relay.clone())
+    };
+    if let Some(aid) = active {
+      let _ = self.ensure_account_view(app, &aid, true).await;
+    }
+    if relay_cfg.enabled {
+      crate::relay::apply_relay_config(Arc::clone(self), app.clone(), relay_cfg);
+    }
+    self.configure_muse_code_proxy(app).await;
+
+    // 5s live probe loop (foreground + lightweight background needs_auth check)
+    let mgr_probe = Arc::clone(self);
+    let app_probe = app.clone();
+    tauri::async_runtime::spawn(async move {
+      loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (fg, bg_ids) = {
+          let st = mgr_probe.inner.lock().await;
+          let fg = st.active_account_id.clone();
+          let bgs: Vec<String> = st
+            .warm_pool
+            .iter()
+            .filter(|(k, e)| Some((*k).clone()) != fg && e.ready)
+            .map(|(k, _)| k.clone())
+            .collect();
+          (fg, bgs)
+        };
+        if let Some(id) = fg {
+          mgr_probe.probe_account_view(&app_probe, &id).await;
+        }
+        for bg in bg_ids {
+          mgr_probe.probe_background_bot_status(&app_probe, &bg).await;
+        }
+        let freed = {
+          let mut st = mgr_probe.inner.lock().await;
+          Self::reclaim_idle_background_views_locked(&app_probe, &mut st, false)
+        };
+        if freed > 0 {
+          let _ = mgr_probe.emit_snapshot(&app_probe).await;
+        }
+      }
+    });
+
+    // Startup 3.5s silent update check + 30-minute background polling
+    let mgr_upd = Arc::clone(self);
+    let app_upd = app.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(3500)).await;
+      loop {
+        let enabled = mgr_upd.inner.lock().await.store.settings.auto_check_updates;
+        if enabled {
+          let _ = mgr_upd.perform_update_check(&app_upd, true).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+      }
+    });
+
+    // 60s Relay Vault automation loop (daily backup + periodic emergency handoff scan)
+    let mgr_vault = Arc::clone(self);
+    let app_vault = app.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(Duration::from_secs(20)).await;
+      loop {
+        mgr_vault.tick_relay_vault_automation(&app_vault).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+      }
+    });
+  }
+
+  pub async fn perform_update_check(&self, app: &AppHandle, silent: bool) -> ManagerSnapshot {
+    let ver = {
+      let mut st = self.inner.lock().await;
+      if st.update_state.status == "downloading" || st.update_state.status == "installing" {
+        return self.make_snapshot_locked(&st);
+      }
+      st.update_state.status = "checking".into();
+      st.update_state.message = Some("正在检查 GitHub 最新版本…".into());
+      st.update_state.current_version.clone()
+    };
+    self.emit_snapshot(app).await;
+    let res = fetch_latest_github_release(&ver).await;
+    {
+      let mut st = self.inner.lock().await;
+      st.update_state = res.clone();
+      if !silent {
+        if res.has_update {
+          st.notice = Some(format!(
+            "发现新版本 v{}，点击右上角「更新」即可自动安装",
+            res.latest_version.as_deref().unwrap_or("")
+          ));
+        } else if let Some(msg) = &res.message {
+          st.notice = Some(msg.clone());
+        }
+      }
+    }
+    self.emit_snapshot(app).await
+  }
+
+  pub async fn dispatch(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    method: &str,
+    args: Vec<Value>,
+  ) -> Result<Value, String> {
+    let arg0 = args.first().cloned().unwrap_or(Value::Null);
+    let arg1 = args.get(1).cloned().unwrap_or(Value::Null);
+    let arg2 = args.get(2).cloned().unwrap_or(Value::Null);
+
+    match method {
+      "getSnapshot" => {
+        let st = self.inner.lock().await;
+        Ok(serde_json::to_value(self.make_snapshot_locked(&st)).unwrap_or(Value::Null))
+      }
+
+      "setSection" => {
+        let sec = arg0.as_str().unwrap_or("accounts").to_string();
+        let active_to_open = {
+          let mut st = self.inner.lock().await;
+          st.active_section = sec.clone();
+          st.notice = None;
+          if sec == "accounts" {
+            st.active_account_id.clone()
+          } else {
+            None
+          }
+        };
+        if let Some(aid) = active_to_open {
+          let _ = self.ensure_account_view(app, &aid, true).await;
+        }
+        {
+          let mut st = self.inner.lock().await;
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "setModalOpen" => {
+        let open = arg0.as_bool().unwrap_or(false);
+        {
+          let mut st = self.inner.lock().await;
+          st.modal_open = open;
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "setSidebarCollapsed" => {
+        let collapsed = arg0.as_bool().unwrap_or(false);
+        {
+          let mut st = self.inner.lock().await;
+          st.sidebar_collapsed = collapsed;
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "reportStageLayout" => {
+        let num = |k: &str| {
+          arg0
+            .get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        if let (Some(vw), Some(vh)) = (num("viewportWidth"), num("viewportHeight")) {
+          let mut st = self.inner.lock().await;
+          let prev = st.measured_layout;
+          // Keep the last good value for anything the current view can't
+          // measure (collapsed sidebar, mini mode, non-account section).
+          st.measured_layout = Some(MeasuredStageLayout {
+            sidebar_width: num("sidebarWidth").or(prev.and_then(|p| p.sidebar_width)),
+            stage_top: num("stageTop").or(prev.and_then(|p| p.stage_top)),
+            top_bar_height: num("topBarHeight").or(prev.and_then(|p| p.top_bar_height)),
+            viewport_width: vw,
+            viewport_height: vh,
+          });
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "startWindowDrag" => {
+        if let Some(win) = app.get_window("main") {
+          let _ = win.start_dragging();
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "toggleWindowZoom" => {
+        if let Some(win) = app.get_window("main") {
+          if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
+          } else {
+            let _ = win.maximize();
+          }
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "setMiniMode" => {
+        let next = arg0.as_bool().unwrap_or(false);
+        let mut st = self.inner.lock().await;
+        if next != st.mini_mode {
+          st.mini_mode = next;
+          if let Some(win) = app.get_window("main") {
+            if next {
+              if let (Ok(sz), Ok(sf)) = (win.inner_size(), win.scale_factor()) {
+                let sf = sf.max(0.5);
+                st.pre_mini_size = Some(((sz.width as f64) / sf, (sz.height as f64) / sf));
+              }
+              let _ = win.unmaximize();
+              let _ = win.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(360.0, 500.0))));
+              let _ = win.set_size(tauri::Size::Logical(LogicalSize::new(420.0, 680.0)));
+              let _ = win.set_always_on_top(true);
+            } else {
+              let _ = win.set_always_on_top(false);
+              let _ = win.set_min_size(Some(tauri::Size::Logical(LogicalSize::new(980.0, 640.0))));
+              let (rw, rh) = st.pre_mini_size.unwrap_or((1360.0, 880.0));
+              let _ = win.set_size(tauri::Size::Logical(LogicalSize::new(rw, rh)));
+            }
+          }
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(json!({ "mini": st.mini_mode }))
+      }
+
+      "setSplitView" => {
+        let raw_id = arg0.as_str().unwrap_or("").trim().to_string();
+        let raw_ratio = arg1.as_f64().unwrap_or(-1.0);
+        let ensure_id: Option<String> = {
+          let mut st = self.inner.lock().await;
+          if raw_ratio > 0.0 {
+            st.split_ratio = raw_ratio.clamp(0.28, 0.72);
+          }
+          if raw_id.is_empty() {
+            st.split_secondary_account_id = None;
+            None
+          } else if st.store.accounts.iter().any(|a| a.id == raw_id)
+            && st.active_account_id.as_deref() != Some(raw_id.as_str())
+          {
+            st.split_secondary_account_id = Some(raw_id.clone());
+            Some(raw_id)
+          } else {
+            None
+          }
+        };
+        if let Some(sec_id) = ensure_id {
+          let _ = self.ensure_account_view(app, &sec_id, true).await;
+        }
+        let mut st = self.inner.lock().await;
+        Self::apply_layout_locked(app, &mut st);
+        Ok(json!({
+          "secondaryAccountId": st.split_secondary_account_id,
+          "ratio": st.split_ratio
+        }))
+      }
+
+      "setActiveMuseZoom" => {
+        let delta = arg0.as_f64().unwrap_or(0.0);
+        let (acc_id, next_zoom) = {
+          let mut st = self.inner.lock().await;
+          let Some(id) = st.active_account_id.clone() else {
+            return Ok(json!({ "zoomPercent": 100 }));
+          };
+          let cur = st.active_zoom.get(&id).copied().unwrap_or(1.0);
+          let next = if delta == 0.0 { 1.0 } else { (cur + delta).clamp(0.6, 1.8) };
+          st.active_zoom.insert(id.clone(), next);
+          (id, next)
+        };
+        if let Some(wv) = self.active_muse_webview(app).await {
+          let _ = wv.eval(&format!("document.documentElement.style.zoom = '{next_zoom:.2}';"));
+        }
+        let _ = acc_id;
+        Ok(json!({ "zoomPercent": (next_zoom * 100.0).round() as i64 }))
+      }
+
+      "freeBackgroundMemory" => {
+        let (freed, warm_count) = {
+          let mut st = self.inner.lock().await;
+          let f = Self::reclaim_idle_background_views_locked(app, &mut st, true);
+          (f, st.warm_pool.len())
+        };
+        if freed > 0 {
+          let _ = self.emit_snapshot(app).await;
+        }
+        Ok(json!({ "freed": freed, "warmCount": warm_count }))
+      }
+
+      "scanScheduledTasks" => {
+        let targets: Vec<(String, String, String)> = {
+          let st = self.inner.lock().await;
+          let active_id = st.active_account_id.clone();
+          st.store
+            .accounts
+            .iter()
+            .filter_map(|acc| {
+              let entry = st.warm_pool.get(&acc.id)?;
+              if !entry.ready && active_id.as_deref() != Some(acc.id.as_str()) {
+                return None;
+              }
+              Some((acc.id.clone(), acc.alias.clone(), entry.webview_label.clone()))
+            })
+            .collect()
+        };
+        let mut results: Vec<Value> = Vec::new();
+        let mut retry_targets: Vec<(String, String, String)> = Vec::new();
+        let scan_js = muse_scripts::scan_scheduled_tasks_js(false);
+        for (acc_id, alias, label) in targets {
+          let Some(wv) = app.get_webview(&label) else { continue };
+          let val = Self::eval_json(&wv, &scan_js)
+            .await
+            .unwrap_or(Value::Null);
+          let arr = val.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+          let has_refreshable = val
+            .get("hasRefreshableActions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+          if arr.is_empty() && has_refreshable {
+            retry_targets.push((acc_id, alias, label));
+            continue;
+          }
+          for (idx, item) in arr.iter().enumerate() {
+            results.push(json!({
+              "id": format!("{acc_id}_{idx}"),
+              "accountId": acc_id,
+              "accountAlias": alias,
+              "title": item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+              "schedule": item.get("schedule").and_then(|v| v.as_str()).unwrap_or(""),
+              "status": item.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+              "nextRun": item.get("nextRun").and_then(|v| v.as_str()).unwrap_or(""),
+              "source": item.get("source").and_then(|v| v.as_str()).unwrap_or("dom"),
+            }));
+          }
+        }
+        if !retry_targets.is_empty() {
+          tokio::time::sleep(Duration::from_millis(650)).await;
+          let retry_js = muse_scripts::scan_scheduled_tasks_js(true);
+          for (acc_id, alias, label) in retry_targets {
+            let Some(wv) = app.get_webview(&label) else { continue };
+            let val = Self::eval_json(&wv, &retry_js)
+              .await
+              .unwrap_or(Value::Null);
+            let Some(arr) = val.get("tasks").and_then(|v| v.as_array()) else { continue };
+            for (idx, item) in arr.iter().enumerate() {
+              results.push(json!({
+                "id": format!("{acc_id}_{idx}"),
+                "accountId": acc_id,
+                "accountAlias": alias,
+                "title": item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                "schedule": item.get("schedule").and_then(|v| v.as_str()).unwrap_or(""),
+                "status": item.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                "nextRun": item.get("nextRun").and_then(|v| v.as_str()).unwrap_or(""),
+                "source": item.get("source").and_then(|v| v.as_str()).unwrap_or("action"),
+              }));
+            }
+          }
+        }
+        Ok(Value::Array(results))
+      }
+
+      "createAccount" => {
+        let raw_alias = arg0.get("alias").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let note = arg0.get("note").and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>();
+        let proxy_url = normalize_account_proxy(arg0.get("proxyUrl").and_then(|v| v.as_str()))?;
+        let timezone = arg0
+          .get("timezone")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(String::from);
+        let tags: Vec<String> = arg0
+          .get("tags")
+          .and_then(|v| v.as_array())
+          .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+          .unwrap_or_default();
+        let pinned = arg0.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ck_raw = arg0.get("cookieText").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let cookies = if ck_raw.is_empty() { vec![] } else { parse_cookie_input(ck_raw)? };
+        let email_hint = if cookies.is_empty() { None } else { extract_email_hint_from_cookies(&cookies) };
+        let (exp_ms, sess_only) = summarize_cookie_expiry(&cookies);
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let new_id = {
+          let mut st = self.inner.lock().await;
+          let count = st.store.accounts.len() + 1;
+          let alias = if !raw_alias.is_empty() {
+            raw_alias.chars().take(48).collect()
+          } else if let Some(em) = &email_hint {
+            em.clone()
+          } else if cookies.is_empty() {
+            format!("待登录账号 {count}")
+          } else {
+            format!("Muse 账号 {count}")
+          };
+          st.store.accounts.push(MuseAccountRecord {
+            id: id.clone(),
+            alias,
+            email: email_hint,
+            display_name: None,
+            note,
+            created_at_ms: now_ms(),
+            auto_alias: raw_alias.is_empty(),
+            proxy_url,
+            timezone,
+            avatar_url: None,
+            quota_text: None,
+            quota_percent: None,
+            quota_detail: None,
+            auth_state: if cookies.is_empty() { "unknown".into() } else { "authenticated".into() },
+            cookie_expires_at_ms: exp_ms,
+            cookie_session_only: sess_only,
+            last_synced_at_ms: None,
+            pinned,
+            tags,
+            email_locked: false,
+          });
+          st.active_account_id = Some(id.clone());
+          st.store.last_active_account_id = Some(id.clone());
+          st.notice = None;
+          st.active_section = "accounts".into();
+          st.notice = Some("已创建独立隔离 Muse 账号容器".into());
+          id
+        };
+        let _ = self.ensure_account_view(app, &new_id, true).await;
+        if !cookies.is_empty() {
+          self.inject_cookies_native(app, &new_id, &cookies).await;
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "selectAccount" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        {
+          let mut st = self.inner.lock().await;
+          if !st.store.accounts.iter().any(|a| a.id == id) {
+            return Err("账号不存在".into());
+          }
+          let prev_active = st.active_account_id.clone();
+          if st.split_secondary_account_id.as_deref() == Some(id.as_str()) {
+            st.split_secondary_account_id = prev_active.filter(|p| p != &id);
+          }
+          st.active_account_id = Some(id.clone());
+          st.store.last_active_account_id = Some(id.clone());
+          st.notice = None;
+          st.active_section = "accounts".into();
+        }
+        let _ = self.ensure_account_view(app, &id, true).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updateAccount" => {
+        let id = arg0.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?.to_string();
+        let mut needs_recreate = false;
+        let mut imported_cookies: Vec<CookieSpec> = vec![];
+        {
+          let mut st = self.inner.lock().await;
+          let idx = st.store.accounts.iter().position(|a| a.id == id).ok_or("账号不存在")?;
+          if let Some(a) = arg0.get("alias").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let next: String = a.chars().take(48).collect();
+            if next != st.store.accounts[idx].alias && !next.starts_with("待登录账号") {
+              st.store.accounts[idx].alias = next;
+              st.store.accounts[idx].auto_alias = false;
+            }
+          }
+          if let Some(n) = arg0.get("note").and_then(|v| v.as_str()) {
+            st.store.accounts[idx].note = n.chars().take(120).collect();
+          }
+          if arg0.get("email").is_some() {
+            let raw_em = arg0.get("email").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            if raw_em.is_empty() {
+              st.store.accounts[idx].email = None;
+              st.store.accounts[idx].email_locked = false;
+            } else if st.store.accounts[idx].email.as_deref() != Some(raw_em.as_str()) {
+              st.store.accounts[idx].email = Some(raw_em.chars().take(120).collect());
+              st.store.accounts[idx].email_locked = true;
+            }
+          }
+          if let Some(tags_arr) = arg0.get("tags").and_then(|v| v.as_array()) {
+            st.store.accounts[idx].tags = tags_arr
+              .iter()
+              .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+              .filter(|s| !s.is_empty())
+              .collect();
+          }
+          if let Some(pin) = arg0.get("pinned").and_then(|v| v.as_bool()) {
+            st.store.accounts[idx].pinned = pin;
+          }
+          if arg0.get("proxyUrl").is_some() {
+            let np = normalize_account_proxy(arg0.get("proxyUrl").and_then(|v| v.as_str()))?;
+            if st.store.accounts[idx].proxy_url != np {
+              let still_needs_relay = np
+                .as_deref()
+                .and_then(parse_authenticated_upstream)
+                .is_some();
+              if !still_needs_relay {
+                if let Some(relay) = st.proxy_relays.remove(&id) {
+                  relay.stop();
+                }
+              }
+              st.store.accounts[idx].proxy_url = np;
+              needs_recreate = true;
+            }
+          }
+          if arg0.get("timezone").is_some() {
+            let ntz = arg0
+              .get("timezone")
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .map(String::from);
+            if st.store.accounts[idx].timezone != ntz {
+              st.store.accounts[idx].timezone = ntz;
+              needs_recreate = true;
+            }
+          }
+          if let Some(ck) = arg0.get("cookieText").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = parse_cookie_input(ck)?;
+            let (exp, sess) = summarize_cookie_expiry(&parsed);
+            st.store.accounts[idx].cookie_expires_at_ms = exp;
+            st.store.accounts[idx].cookie_session_only = sess;
+            st.store.accounts[idx].auth_state = "authenticated".into();
+            if st.store.accounts[idx].email.is_none() {
+              st.store.accounts[idx].email = extract_email_hint_from_cookies(&parsed);
+            }
+            imported_cookies = parsed;
+          }
+          if needs_recreate {
+            if let Some(rem) = st.warm_pool.remove(&id) {
+              if let Some(wv) = app.get_webview(&rem.webview_label) {
+                let _ = wv.close();
+              }
+            }
+          }
+          st.notice = Some("已保存账号配置".into());
+        }
+        if needs_recreate || !imported_cookies.is_empty() {
+          let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
+          let _ = self.ensure_account_view(app, &id, is_fg).await;
+          if !imported_cookies.is_empty() {
+            self.inject_cookies_native(app, &id, &imported_cookies).await;
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "togglePinAccount" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
+            a.pinned = !a.pinned;
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteAccount" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        if !is_safe_account_id(&id) {
+          return Err("无效的账号 ID".into());
+        }
+        let prof_dir = {
+          let mut st = self.inner.lock().await;
+          let existed = st.store.accounts.iter().any(|a| a.id == id);
+          if !existed {
+            return Err("账号不存在".into());
+          }
+          if let Some(rem) = st.warm_pool.remove(&id) {
+            if let Some(wv) = app.get_webview(&rem.webview_label) {
+              let _ = wv.close();
+            }
+          }
+          st.store.accounts.retain(|a| a.id != id);
+          for g in &mut st.store.group_chats {
+            g.members.retain(|m| !(m.kind == "muse" && m.id == id));
+          }
+          st.store.settings.relay_vault.relay_chain_account_ids.retain(|cid| cid != &id);
+          st.store
+            .settings
+            .relay_vault
+            .peer_rules
+            .retain(|r| r.reader_account_id != id && r.source_account_id != id);
+          st.store
+            .settings
+            .relay_vault
+            .account_profiles
+            .retain(|p| p.account_id != id);
+          st.relay_vault_cooldowns.remove(&id);
+          st.relay_vault_latched_accounts.remove(&id);
+          if st.split_secondary_account_id.as_deref() == Some(id.as_str()) {
+            st.split_secondary_account_id = None;
+          }
+          if st.active_account_id.as_deref() == Some(id.as_str()) {
+            st.active_account_id = st.store.accounts.first().map(|a| a.id.clone());
+            st.store.last_active_account_id = st.active_account_id.clone();
+          }
+          st.account_errors.remove(&id);
+          st.account_bot_states.remove(&id);
+          if let Some(relay) = st.proxy_relays.remove(&id) {
+            relay.stop();
+          }
+          st.notice = Some("已删除账号及其隔离数据目录".into());
+          safe_profile_dir(&st.user_data_dir, &id)?
+        };
+        if prof_dir.exists() {
+          let _ = fs::remove_dir_all(prof_dir);
+        }
+        {
+          let mut st = self.inner.lock().await;
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "reorderAccounts" => {
+        if let Some(ids) = arg0.as_array() {
+          let order: Vec<String> = ids.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+          let mut st = self.inner.lock().await;
+          let mut map: HashMap<String, MuseAccountRecord> = st
+            .store
+            .accounts
+            .drain(..)
+            .map(|a| (a.id.clone(), a))
+            .collect();
+          for id in order {
+            if let Some(a) = map.remove(&id) {
+              st.store.accounts.push(a);
+            }
+          }
+          for (_, rem) in map {
+            st.store.accounts.push(rem);
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "clearAccountSession" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        if !is_safe_account_id(&id) {
+          return Err("无效的账号 ID".into());
+        }
+        let prof_dir = {
+          let mut st = self.inner.lock().await;
+          if !st.store.accounts.iter().any(|a| a.id == id) {
+            return Err("账号不存在".into());
+          }
+          if let Some(rem) = st.warm_pool.remove(&id) {
+            if let Some(wv) = app.get_webview(&rem.webview_label) {
+              let _ = wv.close();
+            }
+          }
+          if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
+            a.email = None;
+            a.email_locked = false;
+            a.avatar_url = None;
+            a.quota_text = None;
+            a.quota_percent = None;
+            a.quota_detail = None;
+            a.auth_state = "logged_out".into();
+            a.cookie_expires_at_ms = None;
+            a.cookie_session_only = false;
+          }
+          st.notice = Some("已清理该账号会话，请重新登录".into());
+          safe_profile_dir(&st.user_data_dir, &id)?
+        };
+        if prof_dir.exists() {
+          let _ = fs::remove_dir_all(&prof_dir);
+        }
+        let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
+        let _ = self.ensure_account_view(app, &id, is_fg).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "refreshAccountQuota" => {
+        let target_id = arg0.as_str().filter(|s| !s.is_empty()).map(String::from);
+        let ids: Vec<String> = {
+          let st = self.inner.lock().await;
+          if let Some(t) = target_id {
+            vec![t]
+          } else {
+            st.warm_pool.keys().cloned().collect()
+          }
+        };
+        for id in ids {
+          if let Some(lbl) = self.inner.lock().await.warm_pool.get(&id).map(|e| e.webview_label.clone()) {
+            if let Some(wv) = app.get_webview(&lbl) {
+              let _ = wv.eval("window.__museRefreshBackendQuota && window.__museRefreshBackendQuota(true);");
+            }
+          }
+          tokio::time::sleep(Duration::from_millis(400)).await;
+          self.probe_account_view(app, &id).await;
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "copyAccountCookies" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?;
+        let fmt = arg1.as_str().unwrap_or("netscape");
+        let _ = self.ensure_account_view(app, id, false).await?;
+        let specs = self.export_cookies_native(app, id).await;
+        let formatted = format_cookies_export(&specs, fmt);
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+          let _ = cb.set_text(formatted);
+        }
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!("已复制 {} 条 Cookie（{fmt}）", specs.len()));
+        }
+        self.emit_snapshot(app).await;
+        Ok(json!({ "count": specs.len(), "format": fmt }))
+      }
+
+      "testProxy" => {
+        let raw = arg0.as_str().unwrap_or("");
+        let res = test_proxy_connection(raw).await;
+        Ok(serde_json::to_value(res).unwrap())
+      }
+
+      "reloadActiveMuse" => {
+        if let Some(wv) = self.active_muse_webview(app).await {
+          let _ = wv.eval("location.reload();");
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "navigateActiveMuse" => {
+        let action = arg0.as_str().unwrap_or("home");
+        if let Some(wv) = self.active_muse_webview(app).await {
+          match action {
+            "back" => { let _ = wv.eval("history.back();"); }
+            "forward" => { let _ = wv.eval("history.forward();"); }
+            _ => { let _ = wv.eval("location.href = 'https://muse.ai/';"); }
+          }
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "copyActiveMuseUrl" => {
+        let url_str = self
+          .active_muse_webview(app)
+          .await
+          .and_then(|wv| wv.url().ok())
+          .map(|u| u.to_string())
+          .unwrap_or_else(|| "https://muse.ai/".into());
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+          let _ = cb.set_text(url_str.clone());
+        }
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some("已复制当前 Muse 页面链接".into());
+        }
+        self.emit_snapshot(app).await;
+        Ok(json!({ "url": url_str }))
+      }
+
+      "switchToBestQuotaAccount" => {
+        let best_id = {
+          let st = self.inner.lock().await;
+          self.pick_best_quota_locked(&st, st.active_account_id.as_deref())
+        };
+        let Some(target) = best_id else {
+          return Err("暂无其他可用账号".into());
+        };
+        {
+          let mut st = self.inner.lock().await;
+          st.active_account_id = Some(target.clone());
+          st.store.last_active_account_id = Some(target.clone());
+          st.active_section = "accounts".into();
+          st.notice = Some("已自动切换到额度最充裕的账号".into());
+        }
+        let _ = self.ensure_account_view(app, &target, true).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "continueConversationOnBestAccount" => {
+        let mut excerpt = String::new();
+        if let Some(wv) = self.active_muse_webview(app).await {
+          let mut msgs: Vec<Value> = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+            .await
+            .and_then(|v| v.get("messages").and_then(|m| m.as_array()).cloned())
+            .unwrap_or_default();
+          if msgs.is_empty() {
+            msgs = Self::eval_json(&wv, muse_scripts::EXPORT_CONVERSATION_JS)
+              .await
+              .and_then(|v| v.get("messages").and_then(|m| m.as_array()).cloned())
+              .unwrap_or_default();
+          }
+          let recent: Vec<String> = msgs
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .filter_map(|m| {
+              let role_raw = m.get("role").and_then(|r| r.as_str()).unwrap_or("message");
+              let role = match role_raw {
+                "user" => "用户",
+                "assistant" => "Muse",
+                other => other,
+              };
+              let txt = m
+                .get("content")
+                .or_else(|| m.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
+              if txt.is_empty() {
+                None
+              } else {
+                Some(format!("【{role}】{}", txt.chars().take(900).collect::<String>()))
+              }
+            })
+            .collect();
+          excerpt = recent.join("\n\n").chars().take(3600).collect();
+        }
+        if excerpt.trim().is_empty() {
+          return Err("当前页面未提取到对话记录，请先在对话页使用续聊".into());
+        }
+        let best_id = {
+          let st = self.inner.lock().await;
+          self.pick_best_quota_locked(&st, st.active_account_id.as_deref())
+        }
+        .ok_or("暂无其他可用账号可接力续聊")?;
+        let handoff = format!(
+          "请承接以下上文继续帮我处理（这是刚从另一个 Muse 账号交接过来的对话上下文）：\n\n{excerpt}\n\n请简要确认已理解上下文，然后等待我的下一步指令。"
+        );
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+          let _ = cb.set_text(handoff.clone());
+        }
+        {
+          let mut st = self.inner.lock().await;
+          st.active_account_id = Some(best_id.clone());
+          st.store.last_active_account_id = Some(best_id.clone());
+          st.active_section = "accounts".into();
+          st.notice = Some("已切换至最充裕账号并填入交接上下文（同时已备份到剪贴板）".into());
+        }
+        let lbl = self.ensure_account_view(app, &best_id, true).await?;
+        for _ in 0..24 {
+          let is_ready = {
+            let st = self.inner.lock().await;
+            st.warm_pool.get(&best_id).map(|e| e.ready).unwrap_or(false)
+          };
+          if is_ready {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if let Some(wv) = app.get_webview(&lbl) {
+          let inject_js = muse_scripts::build_inject_composer_js(&handoff, false);
+          for _ in 0..8 {
+            if let Some(res) = Self::eval_json(&wv, &inject_js).await {
+              if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                break;
+              }
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "upsertQuickPrompt" => {
+        let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let label = arg0.get("label").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let content = arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if label.is_empty() || content.is_empty() {
+          return Err("标题和内容不能为空".into());
+        }
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(eid) = id {
+            if let Some(p) = st.store.quick_prompts.iter_mut().find(|x| x.id == eid) {
+              p.label = label;
+              p.content = content;
+            }
+          } else {
+            st.store.quick_prompts.push(QuickPromptRecord {
+              id: uuid::Uuid::new_v4().to_string(),
+              label,
+              content,
+            });
+          }
+          st.notice = Some("已保存常用指令".into());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteQuickPrompt" => {
+        let id = arg0.as_str().ok_or("缺少指令 ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          st.store.quick_prompts.retain(|p| p.id != id);
+          st.notice = Some("已删除常用指令".into());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "openMetaAccountCenter" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
+            a.email_locked = false;
+          }
+          st.active_account_id = Some(id.clone());
+          st.active_section = "accounts".into();
+          st.notice = Some("已打开 Meta 账户中心（将自动同步真实登录邮箱）".into());
+        }
+        let lbl = self.ensure_account_view(app, &id, true).await?;
+        if let Some(wv) = app.get_webview(&lbl) {
+          let _ = wv.eval("location.href = 'https://accountscenter.meta.com/';");
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "openMuseSpaces" => {
+        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        {
+          let mut st = self.inner.lock().await;
+          st.active_account_id = Some(id.clone());
+          st.active_section = "accounts".into();
+        }
+        let lbl = self.ensure_account_view(app, &id, true).await?;
+        if let Some(wv) = app.get_webview(&lbl) {
+          let _ = wv.eval("location.href = 'https://muse.ai/spaces';");
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "openExternalUrl" => {
+        if let Some(u) = arg0.as_str().filter(|s| is_safe_external_http_url(s)) {
+          let _ = open::that(u.trim());
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "revealDownload" => {
+        let p = arg0.as_str().unwrap_or("").trim();
+        if !p.is_empty() && PathBuf::from(p).exists() {
+          #[cfg(windows)]
+          {
+            let _ = std::process::Command::new("explorer")
+              .arg(format!("/select,{p}"))
+              .spawn();
+          }
+          #[cfg(not(windows))]
+          {
+            let _ = open::that(PathBuf::from(p).parent().unwrap_or(std::path::Path::new(".")));
+          }
+        } else {
+          let dl = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+          let _ = open::that(dl);
+        }
+        Ok(Value::Bool(true))
+      }
+
+      "cancelDownload" => {
+        let id = arg0.as_str().unwrap_or("");
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(d) = st.downloads.iter_mut().find(|x| x.id == id) {
+            d.status = "canceled".into();
+            d.updated_at_ms = now_ms();
+          }
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "clearFinishedDownloads" => {
+        {
+          let mut st = self.inner.lock().await;
+          st.downloads.retain(|d| d.status == "downloading");
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "updateRelayConfig" => {
+        let cfg = {
+          let mut st = self.inner.lock().await;
+          if let Some(en) = arg0.get("enabled").and_then(|v| v.as_bool()) {
+            st.store.settings.relay.enabled = en;
+          }
+          if let Some(p) = arg0.get("port").and_then(|v| v.as_u64()) {
+            if (1024..=65535).contains(&p) {
+              st.store.settings.relay.port = p as u16;
+            }
+          }
+          if let Some(u) = arg0.get("relayUrl").and_then(|v| v.as_str()) {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+              st.store.settings.relay.relay_url.clear();
+            } else if let Some((ws_base, _)) = crate::relay::normalize_relay_base_url(trimmed) {
+              st.store.settings.relay.relay_url = ws_base;
+            } else {
+              st.store.settings.relay.relay_url = trimmed.to_string();
+            }
+          }
+          if let Some(m) = arg0.get("mobileBaseUrl").and_then(|v| v.as_str()) {
+            let trimmed = m.trim();
+            st.store.settings.relay.mobile_base_url = if trimmed.is_empty() {
+              "https://museswitcher.org/mobile/".into()
+            } else {
+              trimmed.to_string()
+            };
+          }
+          st.notice = Some(if st.store.settings.relay.enabled {
+            "已开启手机互联（Muse Relay）".into()
+          } else {
+            "已关闭手机互联".into()
+          });
+          st.store.settings.relay.clone()
+        };
+        crate::relay::apply_relay_config(Arc::clone(self), app.clone(), cfg);
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "testRelayEndpoint" => {
+        let raw_url = arg0
+          .as_str()
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .unwrap_or_else(|| {
+            // fallback handled below if empty
+            String::new()
+          });
+        let target = if raw_url.is_empty() {
+          self.inner.lock().await.store.settings.relay.relay_url.clone()
+        } else {
+          raw_url
+        };
+        Ok(crate::relay::test_relay_endpoint(&target).await)
+      }
+
+      "resetRelaySecrets" => {
+        let cfg = {
+          let mut st = self.inner.lock().await;
+          st.store.settings.relay.token = generate_random_hex(16);
+          st.store.settings.relay.room_id = generate_random_hex(12);
+          st.store.settings.relay.e2ee_key = generate_relay_e2ee_key();
+          st.notice = Some("已重置配对密钥，旧设备需重新扫码配对".into());
+          st.store.settings.relay.clone()
+        };
+        crate::relay::apply_relay_config(Arc::clone(self), app.clone(), cfg);
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "saveRelayVaultConfig" => {
+        let mut cfg: RelayVaultConfig =
+          serde_json::from_value(arg0.clone()).map_err(|e| format!("共享接力库配置无效：{e}"))?;
+        cfg.normalize();
+        {
+          let mut st = self.inner.lock().await;
+          let prev = st.store.settings.relay_vault.clone();
+          let prev_key = Self::relay_vault_storage_key(&prev, &st.store.settings.webdav);
+          let next_key = Self::relay_vault_storage_key(&cfg, &st.store.settings.webdav);
+          cfg.last_daily_backup_date = if prev_key == next_key {
+            prev.last_daily_backup_date
+          } else {
+            String::new()
+          };
+          let prev_ts: HashMap<String, i64> = prev
+            .account_profiles
+            .into_iter()
+            .filter_map(|p| p.last_backup_at_ms.map(|ts| (p.account_id, ts)))
+            .collect();
+          for prof in &mut cfg.account_profiles {
+            if let Some(&old_ts) = prev_ts.get(&prof.account_id) {
+              let cur = prof.last_backup_at_ms.unwrap_or(0);
+              prof.last_backup_at_ms = Some(old_ts.max(cur));
+            }
+          }
+          if prev_key != next_key
+            || prev.relay_threshold_remaining_pct != cfg.relay_threshold_remaining_pct
+          {
+            st.relay_vault_latched_accounts.clear();
+          }
+          let enabled = cfg.enabled;
+          st.store.settings.relay_vault = cfg;
+          st.notice = Some(if enabled {
+            "已保存共享记忆库与自动接力配置".into()
+          } else {
+            "已保存共享记忆库配置（当前未启用自动任务）".into()
+          });
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "pickRelayVaultFolder" => {
+        let picked = tokio::task::spawn_blocking(|| {
+          rfd::FileDialog::new()
+            .set_title("选择共享记忆库同步目录")
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+        })
+        .await
+        .map_err(|e| format!("打开文件夹选择器失败：{e}"))?;
+        if let Some(ref dir) = picked {
+          let _ = relay_vault::resolve_safe_local_vault_root(dir, false)?;
+        }
+        Ok(json!({ "path": picked }))
+      }
+
+      "backupRelayVaultNow" => {
+        let _permit = self
+          .relay_vault_sem
+          .clone()
+          .try_acquire_owned()
+          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+        let only_id = arg0.as_str().map(str::trim).filter(|s| !s.is_empty());
+        let (count, target_label, msg) = self.run_relay_vault_backup(app, only_id).await?;
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({
+          "snapshot": snap,
+          "backedUpCount": count,
+          "targetLabel": target_label,
+          "message": msg,
+        }))
+      }
+
+      "readPeerVaultAndInject" => {
+        let rule_id = arg0.as_str().unwrap_or("").trim().to_string();
+        let auto_sub = arg1.as_bool().unwrap_or(false);
+        let (cfg, webdav, rule, reader, source) = {
+          let st = self.inner.lock().await;
+          let rule = st
+            .store
+            .settings
+            .relay_vault
+            .peer_rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+            .ok_or_else(|| "未找到对应的账号互读规则".to_string())?;
+          let reader = st
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.id == rule.reader_account_id)
+            .cloned()
+            .ok_or_else(|| "互读规则中的接收账号已不存在".to_string())?;
+          let source = st
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.id == rule.source_account_id)
+            .cloned()
+            .ok_or_else(|| "互读规则中的来源账号已不存在".to_string())?;
+          (
+            st.store.settings.relay_vault.clone(),
+            st.store.settings.webdav.clone(),
+            rule,
+            reader,
+            source,
+          )
+        };
+        let slug = relay_vault::sanitize_vault_slug(&source.alias, &source.id);
+        let (soul, skills, agents, tasks) =
+          relay_vault::read_account_documents(&slug, &cfg, &webdav).await?;
+        if soul.is_none() && skills.is_none() && agents.is_none() && tasks.is_none() {
+          return Err(format!(
+            "共享库中尚未找到「{}」的备份档案，请先执行一次立即备份",
+            source.alias
+          ));
+        }
+        let prompt = relay_vault::build_peer_share_prompt(
+          &source.alias,
+          &rule,
+          soul.as_deref(),
+          skills.as_deref(),
+          agents.as_deref(),
+          tasks.as_deref(),
+        );
+        {
+          let mut st = self.inner.lock().await;
+          st.active_account_id = Some(reader.id.clone());
+          st.store.last_active_account_id = Some(reader.id.clone());
+          st.active_section = "accounts".into();
+        }
+        let _ = self.ensure_account_view(app, &reader.id, true).await;
+        self.recompute_bounds(app).await;
+        let ok = self
+          .inject_text_with_wait(app, &reader.id, true, &prompt, auto_sub, 12_000)
+          .await;
+        let msg = if ok {
+          format!(
+            "已将「{}」共享记忆注入「{}」{}",
+            source.alias,
+            reader.alias,
+            if auto_sub { "并自动发送" } else { "输入框" }
+          )
+        } else {
+          format!("已切换到「{}」，但等待页面就绪超时，请确认已登录后重试", reader.alias)
+        };
+        {
+          let mut st = self.inner.lock().await;
+          st.relay_vault_status.last_message = Some(msg.clone());
+          st.notice = Some(msg.clone());
+        }
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({
+          "snapshot": snap,
+          "injected": ok,
+          "message": msg,
+        }))
+      }
+
+      "triggerEmergencyRelay" => {
+        let _permit = self
+          .relay_vault_sem
+          .clone()
+          .try_acquire_owned()
+          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+        let source_id = arg0.as_str().unwrap_or("").trim().to_string();
+        let explicit_target = arg1.as_str().map(str::trim).filter(|s| !s.is_empty());
+        let reason = arg2
+          .as_str()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .unwrap_or("手动触发任务接力");
+        let (dispatched, target_alias, file_name, msg) = self
+          .run_emergency_handoff(app, &source_id, explicit_target, reason)
+          .await?;
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({
+          "snapshot": snap,
+          "dispatched": dispatched,
+          "targetAlias": target_alias,
+          "fileName": file_name,
+          "message": msg,
+        }))
+      }
+
+      "scanEmergencyHandoffNow" => {
+        let _permit = self
+          .relay_vault_sem
+          .clone()
+          .try_acquire_owned()
+          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+        let auto_dispatch = arg0.as_bool().unwrap_or(true);
+        let (pending_count, dispatched_count, msg) = self.run_emergency_scan(app, auto_dispatch).await?;
+        let status = self.inner.lock().await.relay_vault_status.clone();
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({
+          "snapshot": snap,
+          "pendingCount": pending_count,
+          "dispatchedCount": dispatched_count,
+          "status": status,
+          "message": msg,
+        }))
+      }
+
+      "injectTextToActiveMuse" => {
+        let text = arg0.as_str().unwrap_or("");
+        let auto_sub = arg1.as_bool().unwrap_or(false);
+        let Some(wv) = self.active_muse_webview(app).await else {
+          return Ok(json!({ "ok": false, "error": "当前未选中 Muse 账号" }));
+        };
+        let js = muse_scripts::build_inject_composer_js(text, auto_sub);
+        let res = Self::eval_json(&wv, &js)
+          .await
+          .unwrap_or_else(|| json!({ "ok": false, "error": "注入失败" }));
+        if auto_sub && !text.trim().is_empty() {
+          let st = self.inner.lock().await;
+          if let Some(aid) = &st.active_account_id {
+            if let Some(acc) = st.store.accounts.iter().find(|a| &a.id == aid) {
+              self.usage_tracker.record_muse_turn(&acc.id, &acc.alias, text, "");
+            }
+          }
+        }
+        Ok(res)
+      }
+
+      "injectTextToAccount" => {
+        let target_id = arg0.as_str().unwrap_or("").trim().to_string();
+        let text = arg1.as_str().unwrap_or("");
+        let auto_sub = arg2.as_bool().unwrap_or(false);
+        if target_id.is_empty() {
+          return Ok(json!({ "ok": false, "error": "缺少目标账号 ID" }));
+        }
+        let is_fg = {
+          let st = self.inner.lock().await;
+          st.active_account_id.as_deref() == Some(target_id.as_str())
+            || st.split_secondary_account_id.as_deref() == Some(target_id.as_str())
+        };
+        let _ = self.ensure_account_view(app, &target_id, is_fg).await;
+        let label_opt = {
+          let st = self.inner.lock().await;
+          st.warm_pool.get(&target_id).map(|e| e.webview_label.clone())
+        };
+        let Some(label) = label_opt else {
+          return Ok(json!({ "ok": false, "error": "账号容器未就绪" }));
+        };
+        let Some(wv) = app.get_webview(&label) else {
+          return Ok(json!({ "ok": false, "error": "账号视图不可用" }));
+        };
+        let js = muse_scripts::build_inject_composer_js(text, auto_sub);
+        let res = Self::eval_json(&wv, &js)
+          .await
+          .unwrap_or_else(|| json!({ "ok": false, "error": "注入失败" }));
+        if auto_sub && !text.trim().is_empty() {
+          let st = self.inner.lock().await;
+          if let Some(acc) = st.store.accounts.iter().find(|a| a.id == target_id) {
+            self.usage_tracker.record_muse_turn(&acc.id, &acc.alias, text, "");
+          }
+        }
+        Ok(res)
+      }
+
+      "readActiveMuseLatestReply" => {
+        let active_id = { self.inner.lock().await.active_account_id.clone() };
+        let Some(wv) = self.active_muse_webview(app).await else {
+          return Ok(json!({ "ok": false, "text": "", "error": "当前未选中 Muse 账号" }));
+        };
+        let val = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or(Value::Null);
+        let msgs = val.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let latest = msgs
+          .iter()
+          .rev()
+          .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+          .or_else(|| msgs.last());
+        let text = latest
+          .and_then(|m| m.get("content").and_then(|v| v.as_str()))
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        Ok(json!({ "ok": !text.is_empty(), "text": text, "accountId": active_id }))
+      }
+
+      "exportActiveConversation" => {
+        let Some(wv) = self.active_muse_webview(app).await else {
+          return Err("请先打开一个 Muse 账号会话".into());
+        };
+        let mut val = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or(Value::Null);
+        let mut msgs = val.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if msgs.is_empty() {
+          val = Self::eval_json(&wv, muse_scripts::EXPORT_CONVERSATION_JS)
+            .await
+            .unwrap_or(Value::Null);
+          msgs = val.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        }
+        let clean_msgs: Vec<(String, String)> = msgs
+          .iter()
+          .filter_map(|m| {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("MESSAGE").to_uppercase();
+            let txt = m
+              .get("content")
+              .or_else(|| m.get("text"))
+              .and_then(|v| v.as_str())
+              .unwrap_or("")
+              .trim()
+              .to_string();
+            if txt.is_empty() { None } else { Some((role, txt)) }
+          })
+          .collect();
+        if clean_msgs.is_empty() {
+          return Err("当前页面未检测到可导出的对话消息".into());
+        }
+        let title = val
+          .get("title")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or("Muse 对话导出");
+        let url = val
+          .get("url")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or("https://muse.ai/");
+        let mut md = format!("# {title}\n\n- 页面：{url}\n\n---\n\n");
+        for (role, txt) in &clean_msgs {
+          md.push_str(&format!("### {role}\n\n{txt}\n\n"));
+        }
+        if let Some(save_path) = rfd::FileDialog::new()
+          .set_file_name("muse-conversation.md")
+          .add_filter("Markdown", &["md"])
+          .save_file()
+        {
+          fs::write(&save_path, md).map_err(|e| format!("保存失败：{e}"))?;
+          {
+            let mut st = self.inner.lock().await;
+            st.notice = Some(format!("已导出 {} 条对话", clean_msgs.len()));
+          }
+          self.emit_snapshot(app).await;
+          return Ok(json!({ "savedPath": save_path.to_string_lossy(), "messageCount": clean_msgs.len() }));
+        }
+        Ok(json!({ "savedPath": Value::Null, "messageCount": clean_msgs.len() }))
+      }
+
+      // ---- Group Chat ----
+      "selectGroupChat" => {
+        let gid = arg0.as_str().map(String::from);
+        {
+          let mut st = self.inner.lock().await;
+          st.active_group_id = gid;
+          st.active_section = "groups".into();
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "createGroupChat" => {
+        let name = arg0.as_str().unwrap_or("").trim().to_string();
+        let members: Vec<MemberKey> = serde_json::from_value(arg1).unwrap_or_default();
+        if name.is_empty() || members.is_empty() {
+          return Err("群聊名称和成员不能为空".into());
+        }
+        {
+          let mut st = self.inner.lock().await;
+          let gid = uuid::Uuid::new_v4().to_string();
+          st.store.group_chats.insert(
+            0,
+            GroupChatRecord {
+              id: gid.clone(),
+              name,
+              members,
+              created_at_ms: now_ms(),
+              messages: vec![],
+              shared_context: String::new(),
+              shared_skills: vec![],
+              member_roles: vec![],
+              workflow_mode: "parallel".into(),
+              max_relay_hops: 2,
+              thread_bindings: HashMap::new(),
+            },
+          );
+          st.active_group_id = Some(gid);
+          st.active_section = "groups".into();
+          Self::apply_layout_locked(app, &mut st);
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updateGroupChat" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let name = arg1.as_str().unwrap_or("").trim().to_string();
+        let members: Vec<MemberKey> = serde_json::from_value(arg2).unwrap_or_default();
+        {
+          let mut st = self.inner.lock().await;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          if !name.is_empty() { g.name = name; }
+          if !members.is_empty() { g.members = members; }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteGroupChat" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let stop_targets = {
+          let mut st = self.inner.lock().await;
+          let targets = Self::cancel_group_tasks_locked(&mut st, gid);
+          st.store.group_chats.retain(|g| g.id != gid);
+          if st.active_group_id.as_deref() == Some(gid) {
+            st.active_group_id = st.store.group_chats.first().map(|g| g.id.clone());
+          }
+          targets
+        };
+        Self::dispatch_stop_to_webviews(app, stop_targets);
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updateGroupKnowledge" => {
+        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let ctx = arg0.get("sharedContext").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let skills: Vec<GroupSharedSkill> = serde_json::from_value(arg0.get("sharedSkills").cloned().unwrap_or(json!([]))).unwrap_or_default();
+        let roles: Vec<GroupMemberRole> = serde_json::from_value(arg0.get("memberRoles").cloned().unwrap_or(json!([]))).unwrap_or_default();
+        {
+          let mut st = self.inner.lock().await;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          g.shared_context = ctx;
+          g.shared_skills = skills;
+          g.member_roles = roles;
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "appendGroupSharedContext" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let snippet = arg1.as_str().unwrap_or("").trim();
+        if !snippet.is_empty() {
+          let mut st = self.inner.lock().await;
+          if let Some(g) = st.store.group_chats.iter_mut().find(|x| x.id == gid) {
+            if !g.shared_context.trim().is_empty() {
+              g.shared_context.push_str("\n\n");
+            }
+            g.shared_context.push_str(snippet);
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "pinLatestRoundConclusion" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let summary = summarize_latest_round(g).ok_or("当前没有可沉淀的完整回复")?;
+          if !g.shared_context.trim().is_empty() {
+            g.shared_context.push_str("\n\n");
+          }
+          g.shared_context.push_str(&summary);
+          st.notice = Some("已将本轮结论沉淀至群聊共享上下文".into());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updateGroupWorkflow" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let raw_mode = arg1.as_str().unwrap_or("parallel");
+        let mode = match raw_mode {
+          "parallel" | "review" | "a2a_relay" | "commander" => raw_mode.to_string(),
+          _ => "parallel".to_string(),
+        };
+        let hops = arg2.as_i64().unwrap_or(2).clamp(1, 5) as i32;
+        {
+          let mut st = self.inner.lock().await;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          g.workflow_mode = mode;
+          g.max_relay_hops = hops;
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "startGroupNewTopic" => {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let keep_ctx = arg1.as_bool().unwrap_or(true);
+        let stop_targets = {
+          let mut st = self.inner.lock().await;
+          let targets = Self::cancel_group_tasks_locked(&mut st, gid);
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          g.messages.clear();
+          g.thread_bindings.clear();
+          if !keep_ctx {
+            g.shared_context.clear();
+          }
+          st.group_context_synced.retain(|k, _| !k.starts_with(&format!("{gid}|")));
+          targets
+        };
+        Self::dispatch_stop_to_webviews(app, stop_targets);
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "sendGroupMessage" => {
+        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?.to_string();
+        let content = arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let targets: Option<Vec<MemberKey>> = arg0.get("targetMembers").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let auto_ch: Option<Vec<String>> = arg0.get("autoChannels").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let attachments: Vec<GroupChatAttachment> = arg0
+          .get("attachments")
+          .and_then(|v| serde_json::from_value(v.clone()).ok())
+          .unwrap_or_default();
+        let quote: Option<GroupQuoteRef> = arg0
+          .get("quote")
+          .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let discussion_rounds = arg0
+          .get("discussionRounds")
+          .and_then(|v| v.as_u64())
+          .unwrap_or(1)
+          .clamp(1, 5) as usize;
+        let snap = self
+          .send_group_message(app, gid, content, targets, auto_ch, attachments, quote, discussion_rounds)
+          .await?;
+        Ok(serde_json::to_value(snap).unwrap())
+      }
+
+      "stopGroupGeneration" => {
+        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
+        let snap = self.stop_group_generation(app, &gid).await;
+        Ok(serde_json::to_value(snap).unwrap())
+      }
+
+      "saveGroupShareImage" => {
+        let data_url = arg0.as_str().ok_or("缺少图片数据")?;
+        let suggested = arg1.as_str().unwrap_or("muse-group-share.png");
+        self.save_group_share_image(app, data_url, suggested).await
+      }
+
+      "retryGroupMessage" => {
+        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
+        let mid = arg1.as_str().ok_or("缺少 messageId")?.to_string();
+        let snap = self.retry_group_message(app, gid, mid).await?;
+        Ok(serde_json::to_value(snap).unwrap())
+      }
+
+      // ---- External Agents ----
+      "upsertExternalAgent" => {
+        let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let kind = arg0.get("kind").and_then(|v| v.as_str()).unwrap_or("openai_api").to_string();
+        let name = arg0.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() { return Err("名称不能为空".into()); }
+        let rec = ExternalAgentRecord {
+          id: id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+          kind,
+          name,
+          created_at_ms: now_ms(),
+          base_url: arg0.get("baseUrl").and_then(|v| v.as_str()).map(String::from),
+          api_key: arg0.get("apiKey").and_then(|v| v.as_str()).map(String::from),
+          model: arg0.get("model").and_then(|v| v.as_str()).map(String::from),
+          command: arg0.get("command").and_then(|v| v.as_str()).map(String::from),
+          args: arg0.get("args").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
+          workdir: arg0.get("workdir").and_then(|v| v.as_str()).map(String::from),
+        };
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(idx) = st.store.external_agents.iter().position(|e| e.id == rec.id) {
+            st.store.external_agents[idx] = rec;
+          } else {
+            st.store.external_agents.insert(0, rec);
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteExternalAgent" => {
+        let id = arg0.as_str().ok_or("缺少外部成员 ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          st.store.external_agents.retain(|e| e.id != id);
+          for g in &mut st.store.group_chats {
+            g.members.retain(|m| m.id != id);
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      // ---- Muse Code Providers ----
+      "getMuseCodeStatus" => {
+        let st = self.inner.lock().await;
+        let status = muse_code::read_status(
+          &st.store.muse_code_providers,
+          st.store.active_muse_code_provider_id.as_deref(),
+          Some(self.muse_code_proxy.status()),
+        );
+        Ok(serde_json::to_value(status).unwrap())
+      }
+
+      "upsertMuseCodeProvider" => {
+        let name = arg0
+          .get("name")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        let base_url = muse_code::normalize_base_url(
+          arg0.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        if name.is_empty() {
+          return Err("供应商名称不能为空".into());
+        }
+        if base_url.is_empty() {
+          return Err("Base URL 不能为空".into());
+        }
+        let id = arg0
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(String::from)
+          .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let preset = arg0
+          .get("preset")
+          .and_then(|v| v.as_str())
+          .unwrap_or("custom")
+          .to_string();
+        let api_key = arg0
+          .get("apiKey")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let model = arg0
+          .get("model")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        let auth_mode = if arg0.get("authMode").and_then(|v| v.as_str()) == Some("none") {
+          "none".to_string()
+        } else {
+          "bearer".to_string()
+        };
+        let latency = arg0.get("lastLatencyMs").and_then(|v| v.as_i64());
+        let models: Vec<String> = arg0
+          .get("availableModels")
+          .and_then(|v| v.as_array())
+          .map(|arr| {
+            arr
+              .iter()
+              .filter_map(|x| x.as_str().map(String::from))
+              .collect()
+          })
+          .unwrap_or_default();
+
+        {
+          let mut st = self.inner.lock().await;
+          let existing = st
+            .store
+            .muse_code_providers
+            .iter()
+            .find(|p| p.id == id)
+            .cloned();
+          let rec = MuseCodeProviderRecord {
+            id: id.clone(),
+            name: name.chars().take(48).collect(),
+            preset,
+            base_url,
+            api_key,
+            model,
+            auth_mode,
+            last_latency_ms: latency.or_else(|| existing.as_ref().and_then(|e| e.last_latency_ms)),
+            available_models: if models.is_empty() {
+              existing
+                .as_ref()
+                .map(|e| e.available_models.clone())
+                .unwrap_or_default()
+            } else {
+              models
+            },
+            updated_at_ms: now_ms(),
+          };
+          if let Some(pos) = st.store.muse_code_providers.iter().position(|p| p.id == id) {
+            st.store.muse_code_providers[pos] = rec.clone();
+          } else {
+            st.store.muse_code_providers.push(rec.clone());
+          }
+          if st.store.active_muse_code_provider_id.as_deref() == Some(id.as_str()) {
+            self.muse_code_proxy.set_active_provider(Some(rec.clone()));
+            let p_url = if st.store.muse_code_proxy_enabled {
+              Some(self.muse_code_proxy.status().base_url)
+            } else {
+              None
+            };
+            let _ = muse_code::apply_provider(Some(&rec), p_url.as_deref());
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteMuseCodeProvider" => {
+        let id = arg0.as_str().ok_or("缺少供应商 ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          let before = st.store.muse_code_providers.len();
+          st.store.muse_code_providers.retain(|p| p.id != id);
+          if st.store.muse_code_providers.len() == before {
+            return Err("供应商不存在".into());
+          }
+          if st.store.active_muse_code_provider_id.as_deref() == Some(id) {
+            st.store.active_muse_code_provider_id = Some("official".to_string());
+            self.muse_code_proxy.set_active_provider(None);
+            let _ = muse_code::apply_provider(None, None);
+          }
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "applyMuseCodeProvider" => {
+        let id = arg0.as_str().unwrap_or("official").trim().to_string();
+        let need_proxy_reconfig = {
+          let mut st = self.inner.lock().await;
+          if id.is_empty() || id == "official" {
+            muse_code::apply_provider(None, None)?;
+            st.store.active_muse_code_provider_id = Some("official".to_string());
+            self.muse_code_proxy.set_active_provider(None);
+            st.notice = Some("已切回 Muse Code 官方默认模式".to_string());
+            false
+          } else {
+            let rec = st
+              .store
+              .muse_code_providers
+              .iter()
+              .find(|p| p.id == id)
+              .cloned()
+              .ok_or("供应商不存在")?;
+            self.muse_code_proxy.set_active_provider(Some(rec.clone()));
+            if st.store.muse_code_proxy_enabled {
+              let p_url = self.muse_code_proxy.status().base_url;
+              muse_code::apply_provider(Some(&rec), Some(&p_url))?;
+              st.notice = Some(format!("Muse Code 已通过本机回环热切到 {}（Key 不落盘 + 精确用量统计）", rec.name));
+            } else {
+              muse_code::apply_provider(Some(&rec), None)?;
+              st.notice = Some(format!("Muse Code 已直连切换到 {}", rec.name));
+            }
+            st.store.active_muse_code_provider_id = Some(rec.id.clone());
+            st.store.muse_code_proxy_enabled
+          }
+        };
+        if need_proxy_reconfig {
+          self.configure_muse_code_proxy(app).await;
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "setMuseCodeProxyConfig" => {
+        let enabled_opt = arg0.get("enabled").and_then(|v| v.as_bool());
+        let port_opt = arg0.get("port").and_then(|v| v.as_u64()).map(|n| n as u16);
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(en) = enabled_opt {
+            st.store.muse_code_proxy_enabled = en;
+          }
+          if let Some(pt) = port_opt {
+            if pt >= 1024 {
+              st.store.muse_code_proxy_port = pt;
+            }
+          }
+          let enabled_now = st.store.muse_code_proxy_enabled;
+          let port_now = st.store.muse_code_proxy_port;
+          if let Some(active_id) = st.store.active_muse_code_provider_id.clone() {
+            if let Some(rec) = st.store.muse_code_providers.iter().find(|p| p.id == active_id).cloned() {
+              let p_url = if enabled_now {
+                Some(format!("http://127.0.0.1:{}/v1", port_now))
+              } else {
+                None
+              };
+              let _ = muse_code::apply_provider(Some(&rec), p_url.as_deref());
+            }
+          }
+          st.notice = Some(if enabled_now {
+            format!("已开启 Muse Code 本机回环转发（127.0.0.1:{}）", port_now)
+          } else {
+            "已关闭本机回环转发，切回直连配置模式".to_string()
+          });
+        }
+        self.configure_muse_code_proxy(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "resetUsageStats" => {
+        let scope = arg0.as_str().unwrap_or("all");
+        self.usage_tracker.reset(scope);
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(match scope {
+            "muse" => "已清空 Muse 账号统计".to_string(),
+            "byok" => "已清空站外 BYOK 统计".to_string(),
+            _ => "已清空全部用量统计".to_string(),
+          });
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "testMuseCodeProvider" => {
+        let base_url = arg0
+          .get("baseUrl")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let api_key = arg0
+          .get("apiKey")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let auth_mode = if arg0.get("authMode").and_then(|v| v.as_str()) == Some("none") {
+          "none"
+        } else {
+          "bearer"
+        };
+        let pid = arg0
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(String::from);
+        let res = muse_code::test_provider(&base_url, &api_key, auth_mode).await;
+        if let Some(pid) = pid {
+          if res.ok {
+            let mut updated = false;
+            {
+              let mut st = self.inner.lock().await;
+              if let Some(p) = st.store.muse_code_providers.iter_mut().find(|x| x.id == pid) {
+                p.last_latency_ms = Some(res.latency_ms);
+                if !res.models.is_empty() {
+                  p.available_models = res.models.clone();
+                }
+                p.updated_at_ms = now_ms();
+                updated = true;
+              }
+            }
+            if updated {
+              let _ = self.persist_and_emit(app).await;
+            }
+          }
+        }
+        Ok(serde_json::to_value(res).unwrap())
+      }
+
+      "restoreMuseCodeBackup" => {
+        muse_code::restore_backup()?;
+        {
+          let mut st = self.inner.lock().await;
+          st.store.active_muse_code_provider_id = None;
+          st.notice = Some("已从自动备份恢复 Muse Code 原始 settings.json".to_string());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "openMuseCodeSettingsFile" => {
+        let path = muse_code::open_settings_file()?;
+        Ok(json!({ "ok": true, "path": path }))
+      }
+
+      // ---- Skills & Plugins ----
+      "upsertSkill" => {
+        let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let name = arg0.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() { return Err("Skill 名称不能为空".into()); }
+        let raw_slug = arg0.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let slug = if raw_slug.is_empty() { slugify_skill_name(&name) } else { slugify_skill_name(raw_slug) };
+        let rec = SkillRecord {
+          id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+          name,
+          slug,
+          description: arg0.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+          category: arg0.get("category").and_then(|v| v.as_str()).unwrap_or("自定义").to_string(),
+          content: arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+          enabled: arg0.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+          scope: arg0.get("scope").and_then(|v| v.as_str()).unwrap_or("global").to_string(),
+          source_path: None,
+          plugin_id: None,
+          updated_at_ms: now_ms(),
+        };
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(idx) = st.store.skills.iter().position(|s| s.id == rec.id) {
+            st.store.skills[idx] = rec;
+          } else {
+            st.store.skills.insert(0, rec);
+          }
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "toggleSkill" => {
+        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        let en = arg1.as_bool().unwrap_or(true);
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(s) = st.store.skills.iter_mut().find(|x| x.id == id) {
+            s.enabled = en;
+          }
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "deleteSkill" => {
+        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        {
+          let mut st = self.inner.lock().await;
+          st.store.skills.retain(|s| s.id != id);
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "importSkillMarkdownFiles" => {
+        let mut imported = 0usize;
+        if let Some(files) = rfd::FileDialog::new()
+          .add_filter("Markdown", &["md", "markdown"])
+          .pick_files()
+        {
+          let mut st = self.inner.lock().await;
+          for f in files {
+            if let Ok(raw) = fs::read_to_string(&f) {
+              let fb = f.file_stem().and_then(|s| s.to_str()).unwrap_or("skill");
+              let rec = parse_skill_markdown(&raw, fb, Some(f.to_string_lossy().to_string()));
+              if let Some(idx) = st.store.skills.iter().position(|s| s.slug == rec.slug) {
+                st.store.skills[idx] = rec;
+              } else {
+                st.store.skills.insert(0, rec);
+              }
+              imported += 1;
+            }
+          }
+          st.notice = Some(format!("已导入 {imported} 个 SKILL.md"));
+        }
+        self.sync_plugins_to_all(app).await;
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({ "snapshot": snap, "imported": imported }))
+      }
+
+      "scanLocalSkillsFolder" => {
+        let target_dir = arg0
+          .as_str()
+          .filter(|s| !s.is_empty())
+          .map(PathBuf::from)
+          .or_else(|| rfd::FileDialog::new().pick_folder());
+        let Some(dir) = target_dir else {
+          let snap = self.emit_snapshot(app).await;
+          return Ok(json!({ "snapshot": snap, "imported": 0, "dirPath": Value::Null }));
+        };
+        let found = scan_local_skills_directory(&dir);
+        let count = found.len();
+        {
+          let mut st = self.inner.lock().await;
+          for rec in found {
+            if let Some(idx) = st.store.skills.iter().position(|s| s.slug == rec.slug) {
+              st.store.skills[idx] = rec;
+            } else {
+              st.store.skills.insert(0, rec);
+            }
+          }
+          st.store.settings.skills_watch_dir = dir.to_string_lossy().to_string();
+          st.notice = Some(format!("已从目录扫描导入 {count} 个 Skill"));
+        }
+        self.sync_plugins_to_all(app).await;
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({ "snapshot": snap, "imported": count, "dirPath": dir.to_string_lossy() }))
+      }
+
+      "exportSkillMarkdown" => {
+        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        let sk = self
+          .inner
+          .lock()
+          .await
+          .store
+          .skills
+          .iter()
+          .find(|s| s.id == id)
+          .cloned()
+          .ok_or("技能不存在")?;
+        if let Some(path) = rfd::FileDialog::new()
+          .set_file_name(&format!("{}-SKILL.md", sk.slug))
+          .save_file()
+        {
+          fs::write(&path, serialize_skill_markdown(&sk)).map_err(|e| e.to_string())?;
+          return Ok(json!({ "savedPath": path.to_string_lossy() }));
+        }
+        Ok(json!({ "savedPath": Value::Null }))
+      }
+
+      "attachSkillToGroup" => {
+        let sid = arg0.as_str().ok_or("缺少 skillId")?;
+        let gid = arg1.as_str().ok_or("缺少 groupId")?;
+        {
+          let mut st = self.inner.lock().await;
+          let sk = st.store.skills.iter().find(|s| s.id == sid).cloned().ok_or("技能不存在")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          if let Some(existing) = g.shared_skills.iter_mut().find(|x| x.name == sk.name) {
+            existing.content = sk.content;
+            existing.enabled = true;
+          } else {
+            g.shared_skills.push(GroupSharedSkill {
+              id: uuid::Uuid::new_v4().to_string(),
+              name: sk.name.clone(),
+              description: sk.description,
+              content: sk.content,
+              enabled: true,
+              global_skill_id: Some(sk.id),
+            });
+          }
+          st.notice = Some(format!("已将「{}」挂载到群聊", sk.name));
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "togglePlugin" => {
+        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let en = arg1.as_bool().unwrap_or(true);
+        {
+          let mut st = self.inner.lock().await;
+          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("插件不存在")?;
+          pl.enabled = en;
+          if pid == "builtin-auto-approve" {
+            st.store.settings.auto_approve = en;
+          }
+          for sk in &mut st.store.skills {
+            if sk.plugin_id.as_deref() == Some(pid) {
+              sk.enabled = en;
+            }
+          }
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updatePluginConfig" => {
+        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        {
+          let mut st = self.inner.lock().await;
+          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("插件不存在")?;
+          if let Some(obj) = arg1.as_object() {
+            for (k, v) in obj {
+              pl.config.insert(k.clone(), v.clone());
+            }
+          }
+          if let Some(css) = arg2.as_str() {
+            pl.custom_css = Some(css.to_string());
+          }
+          if pid == "builtin-quota-keepalive" {
+            if let Some(iv) = pl.config.get("intervalMins").and_then(|v| v.as_i64()) {
+              st.store.settings.silent_sync_interval_mins = iv.clamp(0, 120) as i32;
+            }
+          }
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "installCustomPlugin" => {
+        let raw = arg0.as_str().unwrap_or("");
+        let pl = validate_custom_plugin_manifest(raw)?;
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(idx) = st.store.plugins.iter().position(|p| p.id == pl.id) {
+            st.store.plugins[idx] = pl.clone();
+          } else {
+            st.store.plugins.push(pl.clone());
+          }
+          if let Some(bundled) = &pl.bundled_skills {
+            st.store.skills.retain(|s| s.plugin_id.as_deref() != Some(pl.id.as_str()));
+            for bs in bundled {
+              st.store.skills.insert(
+                0,
+                SkillRecord {
+                  id: uuid::Uuid::new_v4().to_string(),
+                  name: bs.name.clone(),
+                  slug: bs.slug.clone().unwrap_or_else(|| slugify_skill_name(&bs.name)),
+                  description: bs.description.clone(),
+                  category: bs.category.clone().unwrap_or_else(|| pl.name.clone()),
+                  content: bs.content.clone(),
+                  enabled: pl.enabled,
+                  scope: "global".into(),
+                  source_path: None,
+                  plugin_id: Some(pl.id.clone()),
+                  updated_at_ms: now_ms(),
+                },
+              );
+            }
+          }
+          st.notice = Some(format!("已安装插件「{}」", pl.name));
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "importPluginJsonFile" => {
+        if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+          let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+          let pl = validate_custom_plugin_manifest(&raw)?;
+          let snap = Box::pin(self.dispatch(app, "installCustomPlugin", vec![Value::String(raw)])).await?;
+          return Ok(json!({ "snapshot": snap, "pluginName": pl.name }));
+        }
+        let snap = self.emit_snapshot(app).await;
+        Ok(json!({ "snapshot": snap, "pluginName": Value::Null }))
+      }
+
+      "exportPluginJson" => {
+        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let pl = self.inner.lock().await.store.plugins.iter().find(|p| p.id == pid).cloned().ok_or("插件不存在")?;
+        if let Some(path) = rfd::FileDialog::new().set_file_name(&format!("{}.muse-plugin.json", pl.id)).save_file() {
+          fs::write(&path, serde_json::to_string_pretty(&pl).unwrap()).map_err(|e| e.to_string())?;
+          return Ok(json!({ "savedPath": path.to_string_lossy() }));
+        }
+        Ok(json!({ "savedPath": Value::Null }))
+      }
+
+      "deletePlugin" => {
+        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        {
+          let mut st = self.inner.lock().await;
+          let idx = st.store.plugins.iter().position(|p| p.id == pid).ok_or("插件不存在")?;
+          if st.store.plugins[idx].builtin {
+            return Err("内置插件不支持删除".into());
+          }
+          st.store.plugins.remove(idx);
+          st.store.skills.retain(|s| s.plugin_id.as_deref() != Some(pid));
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "runPluginWebhook" => {
+        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let wid = arg1.as_str().ok_or("缺少 webhookId")?;
+        let input = arg2.as_str().unwrap_or("");
+        let (action, acc_name) = {
+          let st = self.inner.lock().await;
+          let pl = st.store.plugins.iter().find(|p| p.id == pid && p.enabled).ok_or("插件未启用")?;
+          let act = pl
+            .webhooks
+            .as_ref()
+            .and_then(|w| w.iter().find(|x| x.id == wid))
+            .cloned()
+            .ok_or("Webhook 不存在")?;
+          let acc = st
+            .store
+            .accounts
+            .iter()
+            .find(|a| Some(a.id.as_str()) == st.active_account_id.as_deref())
+            .map(|a| a.alias.clone())
+            .unwrap_or_default();
+          (act, acc)
+        };
+        let out = execute_plugin_webhook(&action, input, &acc_name, "https://muse.ai/").await?;
+        if action.insert_mode.as_deref() == Some("copy") {
+          if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(out.clone());
+          }
+        }
+        Ok(json!({ "output": out }))
+      }
+
+      // ---- Settings & Adapters ----
+      "saveSiteAdapterOverrides" => {
+        let raw = arg0.as_str().unwrap_or("").trim();
+        let arr: Vec<SiteAdapterConfig> = if raw.is_empty() {
+          vec![]
+        } else {
+          serde_json::from_str(raw).map_err(|_| "站点适配 JSON 格式无效".to_string())?
+        };
+        {
+          let mut st = self.inner.lock().await;
+          st.store.site_adapter_overrides = arr;
+          st.notice = Some("已更新站点适配规则".into());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "resetSiteAdapterOverrides" => {
+        {
+          let mut st = self.inner.lock().await;
+          st.store.site_adapter_overrides.clear();
+          st.notice = Some("已恢复默认 Muse 站点适配规则".into());
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "updateSettings" => {
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(t) = arg0.get("theme").and_then(|v| v.as_str()) {
+            st.store.settings.theme = t.into();
+          }
+          if let Some(m) = arg0.get("minimizeToTray").and_then(|v| v.as_bool()) {
+            st.store.settings.minimize_to_tray = m;
+            self.minimize_to_tray_flag.store(m, Ordering::Relaxed);
+          }
+          if let Some(a) = arg0.get("autoApprove").and_then(|v| v.as_bool()) {
+            st.store.settings.auto_approve = a;
+            if let Some(p) = st.store.plugins.iter_mut().find(|p| p.id == "builtin-auto-approve") {
+              p.enabled = a;
+            }
+          }
+          if let Some(lim) = arg0.get("sameProxyWarmLimit").and_then(|v| v.as_i64()) {
+            let c = lim.clamp(1, MAX_WARM_VIEWS as i64) as i32;
+            st.store.settings.same_proxy_warm_limit = c;
+            st.store.settings.isolate_same_proxy_keep_alive = c <= 1;
+          } else if let Some(iso) = arg0.get("isolateSameProxyKeepAlive").and_then(|v| v.as_bool()) {
+            st.store.settings.isolate_same_proxy_keep_alive = iso;
+            st.store.settings.same_proxy_warm_limit = if iso { 1 } else { st.store.settings.same_proxy_warm_limit.max(2) };
+          }
+          if let Some(pbg) = arg0.get("pauseBackgroundConnections").and_then(|v| v.as_bool()) {
+            st.store.settings.pause_background_connections = pbg;
+          }
+          if let Some(dn) = arg0.get("desktopNotifications").and_then(|v| v.as_bool()) {
+            st.store.settings.desktop_notifications = dn;
+          }
+          if let Some(iv) = arg0.get("silentSyncIntervalMins").and_then(|v| v.as_i64()) {
+            st.store.settings.silent_sync_interval_mins = iv.clamp(0, 120) as i32;
+          }
+          if let Some(acu) = arg0.get("autoCheckUpdates").and_then(|v| v.as_bool()) {
+            st.store.settings.auto_check_updates = acu;
+          }
+        }
+        self.sync_plugins_to_all(app).await;
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "checkForUpdates" => {
+        let silent = arg0.as_bool().unwrap_or(false);
+        Ok(serde_json::to_value(self.perform_update_check(app, silent).await).unwrap())
+      }
+
+      "installUpdate" => {
+        let (dl_url, exp_size, exp_sha) = {
+          let mut st = self.inner.lock().await;
+          let url = st
+            .update_state
+            .download_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .ok_or("当前 Release 暂未包含 Windows 安装包，请点「前往 GitHub」手动下载")?;
+          let sz = st.update_state.asset_size;
+          let sha = st.update_state.asset_sha256.clone();
+          st.update_state.status = "downloading".into();
+          st.update_state.progress = 0.05;
+          st.update_state.message = Some("正在下载 Windows 安装包…".into());
+          (url, sz, sha)
+        };
+        self.emit_snapshot(app).await;
+        let mgr_prog = Arc::clone(self);
+        let app_prog = app.clone();
+        let res = download_and_launch_windows_installer(&dl_url, exp_size, exp_sha.as_deref(), move |prog, msg| {
+          let m = Arc::clone(&mgr_prog);
+          let a = app_prog.clone();
+          tauri::async_runtime::spawn(async move {
+            {
+              let mut st = m.inner.lock().await;
+              st.update_state.status = if prog >= 1.0 { "installing".into() } else { "downloading".into() };
+              st.update_state.progress = prog;
+              st.update_state.message = Some(msg);
+            }
+            m.emit_snapshot(&a).await;
+          });
+        })
+        .await;
+        match res {
+          Ok(_) => {
+            let snap = self.emit_snapshot(app).await;
+            let app_exit = app.clone();
+            tauri::async_runtime::spawn(async move {
+              tokio::time::sleep(Duration::from_millis(800)).await;
+              app_exit.exit(0);
+            });
+            Ok(serde_json::to_value(snap).unwrap())
+          }
+          Err(e) => {
+            {
+              let mut st = self.inner.lock().await;
+              st.update_state.status = "error".into();
+              st.update_state.message = Some(e.clone());
+            }
+            self.emit_snapshot(app).await;
+            Err(e)
+          }
+        }
+      }
+
+      // ---- Backup & WebDAV ----
+      "exportEncryptedBackup" => {
+        let pass = arg0.as_str().unwrap_or("");
+        let payload = self.build_backup_payload(app).await;
+        let env = encrypt_backup_payload(&payload, pass)?;
+        if let Some(path) = rfd::FileDialog::new()
+          .set_file_name("muse-switcher-backup.musebackup")
+          .save_file()
+        {
+          fs::write(&path, serde_json::to_string_pretty(&env).unwrap()).map_err(|e| e.to_string())?;
+          {
+            let mut st = self.inner.lock().await;
+            st.notice = Some(format!("已加密导出 {} 个账号", env.summary.account_count));
+          }
+          self.emit_snapshot(app).await;
+          return Ok(json!({
+            "savedPath": path.to_string_lossy(),
+            "accountCount": env.summary.account_count,
+            "cookieAccountCount": env.summary.cookie_account_count
+          }));
+        }
+        Ok(json!({ "savedPath": Value::Null, "accountCount": env.summary.account_count, "cookieAccountCount": env.summary.cookie_account_count }))
+      }
+
+      "importEncryptedBackup" => {
+        let pass = arg0.as_str().unwrap_or("");
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+          let raw = fs::read(&path).map_err(|e| e.to_string())?;
+          let payload = decrypt_backup_envelope(&raw, pass)?;
+          let summary = self.merge_backup_payload(app, payload).await;
+          let snap = self.persist_and_emit(app).await;
+          return Ok(json!({ "snapshot": snap, "summary": summary }));
+        }
+        let snap = self.emit_snapshot(app).await;
+        Ok(json!({ "snapshot": snap, "summary": Value::Null }))
+      }
+
+      "importLegacyChromeExport" => {
+        if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+          let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+          let accounts = parse_legacy_chrome_export(&raw)?;
+          let count = accounts.len();
+          let mut pending_cookies: Vec<(String, Vec<CookieSpec>)> = Vec::new();
+          {
+            let mut st = self.inner.lock().await;
+            for item in accounts {
+              let (exp, sess) = summarize_cookie_expiry(&item.cookies);
+              let new_id = uuid::Uuid::new_v4().to_string();
+              if !item.cookies.is_empty() {
+                pending_cookies.push((new_id.clone(), item.cookies.clone()));
+              }
+              st.store.accounts.push(MuseAccountRecord {
+                id: new_id,
+                alias: item.alias,
+                email: extract_email_hint_from_cookies(&item.cookies),
+                display_name: None,
+                note: item.note,
+                created_at_ms: item.saved_at,
+                auto_alias: false,
+                proxy_url: None,
+                timezone: None,
+                avatar_url: None,
+                quota_text: None,
+                quota_percent: None,
+                quota_detail: None,
+                auth_state: if item.cookies.is_empty() { "unknown".into() } else { "authenticated".into() },
+                cookie_expires_at_ms: exp,
+                cookie_session_only: sess,
+                last_synced_at_ms: None,
+                pinned: false,
+                tags: vec![],
+                email_locked: false,
+              });
+            }
+            if st.active_account_id.is_none() {
+              st.active_account_id = st.store.accounts.first().map(|a| a.id.clone());
+            }
+            st.notice = Some(format!("已导入 {count} 个旧版账号"));
+          }
+          let active_id = self.inner.lock().await.active_account_id.clone();
+          for (acc_id, cookies) in pending_cookies {
+            let is_fg = active_id.as_deref() == Some(acc_id.as_str());
+            if self.ensure_account_view(app, &acc_id, is_fg).await.is_ok() {
+              self.inject_cookies_native(app, &acc_id, &cookies).await;
+            }
+          }
+          let snap = self.persist_and_emit(app).await;
+          return Ok(json!({ "snapshot": snap, "imported": count }));
+        }
+        let snap = self.emit_snapshot(app).await;
+        Ok(json!({ "snapshot": snap, "imported": 0 }))
+      }
+
+      "testWebDav" => {
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        {
+          let mut st = self.inner.lock().await;
+          st.store.settings.webdav = cfg.clone();
+          save_store_atomic(&st.store, &st.store_path);
+        }
+        Ok(serde_json::to_value(test_webdav_connection(&cfg).await?).unwrap())
+      }
+
+      "pushWebDav" => {
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        let pass = arg1.as_str().unwrap_or("");
+        {
+          let mut st = self.inner.lock().await;
+          st.store.settings.webdav = cfg.clone();
+          save_store_atomic(&st.store, &st.store_path);
+        }
+        let payload = self.build_backup_payload(app).await;
+        let res = push_encrypted_webdav(&cfg, &payload, pass).await?;
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!("已加密上传 {} 个账号至 WebDAV", res.account_count));
+        }
+        self.emit_snapshot(app).await;
+        Ok(serde_json::to_value(res).unwrap())
+      }
+
+      "pullWebDav" => {
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        let pass = arg1.as_str().unwrap_or("");
+        {
+          let mut st = self.inner.lock().await;
+          st.store.settings.webdav = cfg.clone();
+          save_store_atomic(&st.store, &st.store_path);
+        }
+        let payload = pull_encrypted_webdav(&cfg, pass).await?;
+        let summary = self.merge_backup_payload(app, payload).await;
+        let snap = self.persist_and_emit(app).await;
+        Ok(json!({ "snapshot": snap, "summary": summary }))
+      }
+
+      _ => Err(format!("未知方法: {method}")),
+    }
+  }
+
+  async fn active_muse_webview(&self, app: &AppHandle) -> Option<tauri::Webview> {
+    let label = {
+      let st = self.inner.lock().await;
+      let id = st.active_account_id.as_ref()?;
+      st.warm_pool.get(id)?.webview_label.clone()
+    };
+    app.get_webview(&label)
+  }
+
+  async fn inject_cookies_native(&self, app: &AppHandle, account_id: &str, cookies: &[CookieSpec]) -> usize {
+    let label = {
+      let st = self.inner.lock().await;
+      match st.warm_pool.get(account_id) {
+        Some(e) => e.webview_label.clone(),
+        None => return 0,
+      }
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return 0;
+    };
+    let allowed: Vec<CookieSpec> = cookies
+      .iter()
+      .filter(|c| !c.name.trim().is_empty() && is_muse_allowed_cookie_domain(&c.domain))
+      .cloned()
+      .collect();
+    if allowed.is_empty() {
+      return 0;
+    }
+
+    let wv_native = wv.clone();
+    let (injected_count, fallback_js) = tokio::task::spawn_blocking(move || {
+      let mut ok_count = 0usize;
+      let mut js_fallback = String::new();
+      for c in allowed {
+        let mut ck = WebCookie::new(c.name.clone(), c.value.clone());
+        let dom = c.domain.trim();
+        ck.set_domain(if dom.is_empty() { "muse.ai".to_string() } else { dom.to_string() });
+        let path = c.path.trim();
+        ck.set_path(if path.is_empty() { "/".to_string() } else { path.to_string() });
+        let mut secure = c.secure;
+        if let Some(ss) = c.same_site.as_deref() {
+          match ss.trim().to_ascii_lowercase().as_str() {
+            "strict" => ck.set_same_site(Some(SameSite::Strict)),
+            "lax" => ck.set_same_site(Some(SameSite::Lax)),
+            "none" | "no_restriction" => {
+              ck.set_same_site(Some(SameSite::None));
+              secure = true;
+            }
+            _ => {}
+          }
+        }
+        ck.set_secure(secure);
+        ck.set_http_only(c.http_only);
+        if let Some(exp) = c.expiration_date {
+          if exp.is_finite() && exp > 0.0 {
+            let secs = if exp > 10_000_000_000.0 { (exp / 1000.0) as i64 } else { exp as i64 };
+            if let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs) {
+              ck.set_expires(Expiration::DateTime(dt));
+            }
+          }
+        }
+        if wv_native.set_cookie(ck).is_ok() {
+          ok_count += 1;
+        } else if !c.http_only {
+          let mut line = format!("{}={}; path={}", c.name, c.value, if path.is_empty() { "/" } else { path });
+          if !dom.is_empty() {
+            line.push_str(&format!("; domain={dom}"));
+          }
+          if secure {
+            line.push_str("; secure");
+          }
+          if let Ok(js_str) = serde_json::to_string(&line) {
+            js_fallback.push_str(&format!("try{{document.cookie={js_str};}}catch(_){{}}"));
+          }
+        }
+      }
+      (ok_count, js_fallback)
+    })
+    .await
+    .unwrap_or((0, String::new()));
+
+    if !fallback_js.is_empty() {
+      let _ = wv.eval(&format!("(() => {{{fallback_js}}})();"));
+    }
+    if injected_count > 0 {
+      let on_muse = wv
+        .url()
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("muse.ai") || h.to_ascii_lowercase().ends_with(".muse.ai")))
+        .unwrap_or(false);
+      if on_muse {
+        let _ = wv.eval("location.reload();");
+      } else {
+        let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
+      }
+    }
+    injected_count
+  }
+
+  async fn export_cookies_native(&self, app: &AppHandle, account_id: &str) -> Vec<CookieSpec> {
+    let label = {
+      let st = self.inner.lock().await;
+      match st.warm_pool.get(account_id) {
+        Some(e) => e.webview_label.clone(),
+        None => return vec![],
+      }
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return vec![];
+    };
+    let wv_native = wv.clone();
+    let native_specs: Vec<CookieSpec> = tokio::task::spawn_blocking(move || {
+      let Ok(list) = wv_native.cookies() else {
+        return vec![];
+      };
+      let mut out = Vec::new();
+      for c in list {
+        let domain = c.domain().unwrap_or("muse.ai").to_string();
+        if !is_muse_allowed_cookie_domain(&domain) {
+          continue;
+        }
+        let exp_secs = c.expires_datetime().map(|dt| dt.unix_timestamp() as f64);
+        let same_site = c.same_site().map(|s| match s {
+          SameSite::Strict => "strict".to_string(),
+          SameSite::Lax => "lax".to_string(),
+          SameSite::None => "none".to_string(),
+        });
+        out.push(CookieSpec {
+          name: c.name().to_string(),
+          value: c.value().to_string(),
+          domain: domain.clone(),
+          path: c.path().unwrap_or("/").to_string(),
+          secure: c.secure().unwrap_or(false),
+          http_only: c.http_only().unwrap_or(false),
+          same_site,
+          expiration_date: exp_secs,
+          host_only: Some(!domain.starts_with('.')),
+          session: Some(exp_secs.is_none()),
+        });
+      }
+      out
+    })
+    .await
+    .unwrap_or_default();
+
+    if !native_specs.is_empty() {
+      return native_specs;
+    }
+    if let Some(val) = Self::eval_json(&wv, "JSON.stringify(document.cookie || '')").await {
+      if let Some(raw) = val.as_str() {
+        if let Ok(parsed) = parse_cookie_input(raw) {
+          return parsed;
+        }
+      }
+    }
+    vec![]
+  }
+
+  fn pick_best_quota_locked(&self, st: &InnerState, excluding: Option<&str>) -> Option<String> {
+    let mut cands: Vec<(MuseAccountRecord, AccountQuotaEval)> = st
+      .store
+      .accounts
+      .iter()
+      .filter(|a| {
+        Some(a.id.as_str()) != excluding
+          && a.auth_state != "logged_out"
+          && !st.account_errors.contains_key(&a.id)
+      })
+      .map(|a| (a.clone(), evaluate_account_quota(a)))
+      .collect();
+    cands.sort_by_key(|(_, e)| (e.tier, e.effective_used_percent));
+    cands.first().map(|(a, _)| a.id.clone())
+  }
+
+  async fn build_backup_payload(self: &Arc<Self>, app: &AppHandle) -> BackupPayload {
+    let accounts = {
+      let st = self.inner.lock().await;
+      st.store.accounts.clone()
+    };
+    let mut account_cookies: HashMap<String, Vec<CookieSpec>> = HashMap::new();
+    for acc in &accounts {
+      let already_warm = {
+        let st = self.inner.lock().await;
+        st.warm_pool.contains_key(&acc.id)
+      };
+      if !already_warm {
+        let _ = self.ensure_account_view(app, &acc.id, false).await;
+      }
+      let specs = self.export_cookies_native(app, &acc.id).await;
+      if !specs.is_empty() {
+        account_cookies.insert(acc.id.clone(), specs);
+      }
+    }
+    let st = self.inner.lock().await;
+    BackupPayload {
+      version: 1,
+      exported_at_ms: now_ms(),
+      accounts: st.store.accounts.clone(),
+      account_cookies,
+      group_chats: st.store.group_chats.clone(),
+      external_agents: st.store.external_agents.clone(),
+      muse_code_providers: st.store.muse_code_providers.clone(),
+      quick_prompts: st.store.quick_prompts.clone(),
+      skills: st.store.skills.clone(),
+      plugins: st.store.plugins.clone(),
+      site_adapter_overrides: st.store.site_adapter_overrides.clone(),
+    }
+  }
+
+  async fn merge_backup_payload(self: &Arc<Self>, app: &AppHandle, payload: BackupPayload) -> SyncImportSummary {
+    let mut s = SyncImportSummary {
+      added_accounts: 0,
+      updated_accounts: 0,
+      imported_cookie_accounts: 0,
+      merged_groups: 0,
+      merged_external_agents: 0,
+      merged_skills: 0,
+      merged_plugins: 0,
+    };
+    let remapped_ids = {
+      let mut st = self.inner.lock().await;
+      let mut remapped_ids: HashMap<String, String> = HashMap::new();
+      for mut acc in payload.accounts {
+        if !is_safe_account_id(&acc.id) {
+          let old_id = acc.id.clone();
+          let new_id = uuid::Uuid::new_v4().to_string();
+          remapped_ids.insert(old_id, new_id.clone());
+          acc.id = new_id;
+        }
+        if let Some(ex) = st.store.accounts.iter_mut().find(|a| a.id == acc.id) {
+          if ex.email.is_none() { ex.email = acc.email; }
+          if ex.proxy_url.is_none() { ex.proxy_url = acc.proxy_url; }
+          if ex.timezone.is_none() { ex.timezone = acc.timezone; }
+          s.updated_accounts += 1;
+        } else {
+          st.store.accounts.push(acc);
+          s.added_accounts += 1;
+        }
+      }
+      for e in payload.external_agents {
+        if !st.store.external_agents.iter().any(|x| x.id == e.id) {
+          st.store.external_agents.push(e);
+          s.merged_external_agents += 1;
+        }
+      }
+      for mp in payload.muse_code_providers {
+        if !st.store.muse_code_providers.iter().any(|x| x.id == mp.id) {
+          st.store.muse_code_providers.push(mp);
+        }
+      }
+      for qp in payload.quick_prompts {
+        if !st.store.quick_prompts.iter().any(|x| x.id == qp.id) {
+          st.store.quick_prompts.push(qp);
+        }
+      }
+      for mut g in payload.group_chats {
+        remap_group_chat_account_ids(&mut g, &remapped_ids);
+        if !st.store.group_chats.iter().any(|x| x.id == g.id) {
+          st.store.group_chats.push(g);
+          s.merged_groups += 1;
+        }
+      }
+      for sk in payload.skills {
+        if !st.store.skills.iter().any(|x| x.slug == sk.slug) {
+          st.store.skills.push(sk);
+          s.merged_skills += 1;
+        }
+      }
+      for pl in payload.plugins {
+        if !pl.builtin && !st.store.plugins.iter().any(|x| x.id == pl.id) {
+          st.store.plugins.push(pl);
+          s.merged_plugins += 1;
+        }
+      }
+      st.store.plugins = ensure_builtin_plugins(st.store.plugins.clone());
+      if st.active_account_id.is_none() {
+        st.active_account_id = st.store.accounts.first().map(|a| a.id.clone());
+      }
+      remapped_ids
+    };
+    let active_id = self.inner.lock().await.active_account_id.clone();
+    for (raw_acc_id, cookies) in payload.account_cookies {
+      if cookies.is_empty() {
+        continue;
+      }
+      let acc_id = remapped_ids.get(&raw_acc_id).cloned().unwrap_or(raw_acc_id);
+      if !is_safe_account_id(&acc_id) {
+        continue;
+      }
+      let exists = {
+        let st = self.inner.lock().await;
+        st.store.accounts.iter().any(|a| a.id == acc_id)
+      };
+      if !exists {
+        continue;
+      }
+      let is_fg = active_id.as_deref() == Some(acc_id.as_str());
+      if self.ensure_account_view(app, &acc_id, is_fg).await.is_ok() {
+        if self.inject_cookies_native(app, &acc_id, &cookies).await > 0 {
+          s.imported_cookie_accounts += 1;
+        }
+      }
+    }
+    self.sync_plugins_to_all(app).await;
+    s
+  }
+
+  // ---- Group Chat Engine ----
+  fn eligible_members_locked(st: &InnerState, group: &GroupChatRecord) -> Vec<EligibleMember> {
+    let mut out = Vec::new();
+    for m in &group.members {
+      if m.kind == "muse" {
+        if let Some(acc) = st.store.accounts.iter().find(|a| a.id == m.id) {
+          if acc.auth_state != "logged_out" && !st.account_errors.contains_key(&acc.id) {
+            out.push(EligibleMember {
+              key: m.clone(),
+              alias: acc.alias.clone(),
+            });
+          }
+        }
+      } else if let Some(ext) = st.store.external_agents.iter().find(|e| e.id == m.id) {
+        out.push(EligibleMember {
+          key: m.clone(),
+          alias: ext.name.clone(),
+        });
+      }
+    }
+    out
+  }
+
+  fn pick_auto_channel_locked(
+    st: &InnerState,
+    group: &GroupChatRecord,
+    channel: &str,
+    eligible: &[EligibleMember],
+    excluded: &[MemberKey],
+  ) -> Result<EligibleMember, String> {
+    let now = now_ms();
+    let mut usable: Vec<(EligibleMember, bool, bool, AccountQuotaEval, i64)> = Vec::new();
+    for m in eligible.iter().filter(|m| m.key.kind == channel && !excluded.contains(&m.key)) {
+      let ev = if m.key.kind == "muse" {
+        let Some(acc) = st.store.accounts.iter().find(|a| a.id == m.key.id) else { continue };
+        evaluate_account_quota(acc)
+      } else {
+        AccountQuotaEval { depleted: false, sticky_ok: true, tier: 3, effective_used_percent: 50 }
+      };
+      if ev.depleted { continue; }
+      let k = m.key.key_id();
+      usable.push((
+        m.clone(),
+        st.cooldown_until_ms.get(&k).copied().unwrap_or(0) > now,
+        st.busy_members.contains(&k),
+        ev,
+        st.last_assigned_ms.get(&k).copied().unwrap_or(0),
+      ));
+    }
+    if usable.is_empty() {
+      return Err(format!("渠道「{channel}」下暂无可用成员"));
+    }
+    let sticky_k = format!("{}:{channel}", group.id);
+    if let Some(sk) = st.sticky_channel_account.get(&sticky_k) {
+      if let Some(hit) = usable.iter().find(|u| &u.0.key == sk && !u.1 && !u.2 && u.3.sticky_ok) {
+        return Ok(hit.0.clone());
+      }
+    }
+    usable.sort_by_key(|u| (u.1, u.2, u.3.tier, u.3.effective_used_percent, u.4));
+    Ok(usable[0].0.clone())
+  }
+
+  fn validate_group_attachments(raw: Vec<GroupChatAttachment>) -> Vec<GroupChatAttachment> {
+    let mut out = Vec::new();
+    for item in raw.into_iter().take(4) {
+      if !is_valid_group_image_data_url(&item.data_url) {
+        continue;
+      }
+      let mime_lc = item.mime_type.trim().to_ascii_lowercase();
+      let safe_mime = match mime_lc.as_str() {
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => mime_lc,
+        _ => "image/png".to_string(),
+      };
+      let safe_name: String = item.name.trim().chars().take(80).collect();
+      let safe_id: String = if item.id.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+      } else {
+        item.id.trim().chars().take(64).collect()
+      };
+      out.push(GroupChatAttachment {
+        id: safe_id,
+        name: if safe_name.is_empty() {
+          format!("image-{}.png", out.len() + 1)
+        } else {
+          safe_name
+        },
+        mime_type: safe_mime,
+        data_url: item.data_url.trim().to_string(),
+        size_bytes: item.size_bytes,
+      });
+    }
+    out
+  }
+
+  fn effective_group_prompt(
+    content: &str,
+    quote: Option<&GroupQuoteRef>,
+    has_attachments: bool,
+  ) -> String {
+    let base = content.trim();
+    let text = if base.is_empty() && has_attachments {
+      "请查看并分析附图内容。"
+    } else {
+      base
+    };
+    if let Some(q) = quote {
+      let snip: String = q.snippet.trim().chars().take(320).collect();
+      if !snip.is_empty() {
+        let who = q.sender_name.trim();
+        let label = if who.is_empty() { "历史消息" } else { who };
+        return format!("[引用「{label}」的发言]\n{snip}\n\n{text}");
+      }
+    }
+    text.to_string()
+  }
+
+  fn get_group_cancel_token_locked(
+    st: &mut InnerState,
+    group_id: &str,
+  ) -> (u64, Arc<AtomicBool>, Arc<Notify>) {
+    let gen = *st.group_run_gen.entry(group_id.to_string()).or_insert(0);
+    let (flag, notify) = st
+      .group_cancel_flags
+      .entry(group_id.to_string())
+      .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new())))
+      .clone();
+    (gen, flag, notify)
+  }
+
+  fn retain_group_members_locked(st: &mut InnerState, keys: &[String]) {
+    for k in keys {
+      *st.in_flight_group_counts.entry(k.clone()).or_insert(0) += 1;
+      st.busy_members.insert(k.clone());
+    }
+  }
+
+  fn release_group_members_locked(app: &AppHandle, st: &mut InnerState, keys: &[String]) {
+    for k in keys {
+      if let Some(c) = st.in_flight_group_counts.get_mut(k) {
+        *c = c.saturating_sub(1);
+        if *c == 0 {
+          st.in_flight_group_counts.remove(k);
+          st.busy_members.remove(k);
+        }
+      }
+    }
+    Self::apply_layout_locked(app, st);
+  }
+
+  fn cancel_group_tasks_locked(
+    st: &mut InnerState,
+    group_id: &str,
+  ) -> Vec<(String, Vec<SiteAdapterConfig>)> {
+    let next_gen = st.group_run_gen.entry(group_id.to_string()).or_insert(0);
+    *next_gen = next_gen.wrapping_add(1);
+    if let Some((old_flag, old_notify)) = st.group_cancel_flags.insert(
+      group_id.to_string(),
+      (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new())),
+    ) {
+      old_flag.store(true, Ordering::SeqCst);
+      old_notify.notify_waiters();
+    }
+    let overrides = st.store.site_adapter_overrides.clone();
+    let mut stop_labels = Vec::new();
+    if let Some(g) = st.store.group_chats.iter().find(|g| g.id == group_id) {
+      let mut seen = HashSet::new();
+      for m in &g.messages {
+        if m.role == "assistant"
+          && matches!(m.status.as_str(), "sending" | "streaming")
+        {
+          if let Some(sender) = &m.sender {
+            if sender.kind == "muse" && seen.insert(sender.id.clone()) {
+              if let Some(entry) = st.warm_pool.get(&sender.id) {
+                stop_labels.push((entry.webview_label.clone(), overrides.clone()));
+              }
+            }
+          }
+        }
+      }
+    }
+    stop_labels
+  }
+
+  fn dispatch_stop_to_webviews(app: &AppHandle, targets: Vec<(String, Vec<SiteAdapterConfig>)>) {
+    for (label, overrides) in targets {
+      if let Some(wv) = app.get_webview(&label) {
+        let host = wv
+          .url()
+          .ok()
+          .and_then(|u| u.host_str().map(String::from))
+          .unwrap_or_else(|| "muse.ai".into());
+        let adapter = resolve_adapter_for_host(&overrides, &host);
+        let js = muse_scripts::build_stop_group_webview_js(&adapter);
+        let _ = wv.eval(&js);
+      }
+    }
+  }
+
+  async fn is_group_run_cancelled(&self, group_id: &str, expected_gen: u64, cancel: &Arc<AtomicBool>) -> bool {
+    if cancel.load(Ordering::SeqCst) {
+      return true;
+    }
+    let st = self.inner.lock().await;
+    st.group_run_gen.get(group_id).copied().unwrap_or(0) != expected_gen
+  }
+
+  async fn stop_group_generation(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+  ) -> ManagerSnapshot {
+    let stop_targets = {
+      let mut st = self.inner.lock().await;
+      let targets = Self::cancel_group_tasks_locked(&mut st, group_id);
+      if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        for m in &mut g.messages {
+          if m.role == "assistant"
+            && matches!(m.status.as_str(), "queued" | "sending" | "streaming")
+          {
+            m.status = "stopped".into();
+            m.error = None;
+          }
+        }
+      }
+      st.notice = Some("已停止本轮群聊生成".into());
+      targets
+    };
+    Self::dispatch_stop_to_webviews(app, stop_targets);
+    self.persist_and_emit(app).await
+  }
+
+  async fn save_group_share_image(
+    &self,
+    app: &AppHandle,
+    data_url: &str,
+    suggested_name: &str,
+  ) -> Result<Value, String> {
+    use base64::Engine;
+    let trimmed = data_url.trim();
+    let lower_prefix = trimmed.get(..22).unwrap_or("").to_ascii_lowercase();
+    if lower_prefix != "data:image/png;base64," {
+      return Err("仅支持保存 PNG 图片".into());
+    }
+    let b64 = &trimmed[22..];
+    if b64.len() > 34_000_000 {
+      return Err("图片数据超出大小限制".into());
+    }
+    let png_bytes = base64::engine::general_purpose::STANDARD
+      .decode(b64)
+      .map_err(|_| "图片 Base64 数据无效".to_string())?;
+    if png_bytes.len() < 8 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+      return Err("图片数据无效或不是有效的 PNG 文件".into());
+    }
+    let clean_raw: String = suggested_name
+      .chars()
+      .map(|c| {
+        if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+          c
+        } else {
+          '-'
+        }
+      })
+      .collect();
+    let mut clean_name = clean_raw
+      .trim_matches(|c| c == '.' || c == '-')
+      .chars()
+      .take(80)
+      .collect::<String>();
+    while clean_name.contains("..") {
+      clean_name = clean_name.replace("..", ".");
+    }
+    let stem_upper = clean_name
+      .strip_suffix(".png")
+      .or_else(|| clean_name.strip_suffix(".PNG"))
+      .unwrap_or(&clean_name)
+      .to_ascii_uppercase();
+    let is_win_reserved = matches!(
+      stem_upper.as_str(),
+      "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    let file_name = if clean_name.is_empty() || is_win_reserved {
+      "muse-group-share.png".to_string()
+    } else if clean_name.to_ascii_lowercase().ends_with(".png") {
+      clean_name
+    } else {
+      format!("{clean_name}.png")
+    };
+    let saved: Option<PathBuf> = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+      let path = rfd::FileDialog::new()
+        .add_filter("PNG Image", &["png"])
+        .set_file_name(&file_name)
+        .save_file();
+      if let Some(p) = path {
+        fs::write(&p, &png_bytes).map_err(|e| format!("保存图片失败：{e}"))?;
+        Ok(Some(p))
+      } else {
+        Ok(None)
+      }
+    })
+    .await
+    .map_err(|e| format!("打开保存对话框失败：{e}"))??;
+    if let Some(path) = saved {
+      let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("muse-group-share.png")
+        .to_string();
+      {
+        self.inner.lock().await.notice = Some(format!("长图已保存至 {fname}"));
+      }
+      self.emit_snapshot(app).await;
+      Ok(json!({ "savedPath": path.to_string_lossy().to_string() }))
+    } else {
+      Ok(json!({ "canceled": true }))
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn send_group_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    content: String,
+    target_members: Option<Vec<MemberKey>>,
+    auto_channels: Option<Vec<String>>,
+    raw_attachments: Vec<GroupChatAttachment>,
+    raw_quote: Option<GroupQuoteRef>,
+    discussion_rounds: usize,
+  ) -> Result<ManagerSnapshot, String> {
+    let attachments = Self::validate_group_attachments(raw_attachments);
+    if content.is_empty() && attachments.is_empty() {
+      return Err("发送内容不能为空".into());
+    }
+    let total_rounds = discussion_rounds.clamp(1, 5);
+    let clean_quote = raw_quote.and_then(|q| {
+      let snip: String = q.snippet.trim().chars().take(320).collect();
+      if snip.is_empty() {
+        None
+      } else {
+        Some(GroupQuoteRef {
+          message_id: q.message_id.chars().take(64).collect(),
+          sender_name: q.sender_name.trim().chars().take(48).collect(),
+          snippet: snip,
+        })
+      }
+    });
+    let prompt_text = Self::effective_group_prompt(&content, clean_quote.as_ref(), !attachments.is_empty());
+
+    let (workflow_mode, jobs, run_gen, cancel_flag, cancel_notify, total_rounds, reserved_muse_keys) = {
+      let mut st = self.inner.lock().await;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let g_clone = st.store.group_chats[g_idx].clone();
+      let eff_rounds = if g_clone.workflow_mode == "a2a_relay" {
+        1
+      } else {
+        total_rounds
+      };
+      let eligible = Self::eligible_members_locked(&st, &g_clone);
+      if eligible.is_empty() {
+        return Err("当前群聊没有可用的在线成员".into());
+      }
+      let parsed = parse_at_mentions(&content, &eligible);
+      let mut dispatch_list: Vec<(EligibleMember, Option<String>)> = Vec::new();
+      if parsed.mention_all {
+        dispatch_list = eligible.iter().cloned().map(|m| (m, None)).collect();
+      } else {
+        let explicit = if !parsed.keys.is_empty() { parsed.keys } else { target_members.unwrap_or_default() };
+        for k in explicit {
+          if let Some(hit) = eligible.iter().find(|m| m.key == k) {
+            if !dispatch_list.iter().any(|(d, _)| d.key == k) {
+              dispatch_list.push((hit.clone(), None));
+            }
+          }
+        }
+        let mut all_ch = auto_channels.unwrap_or_default();
+        for ch in parsed.channels {
+          if !all_ch.contains(&ch) { all_ch.push(ch); }
+        }
+        for ch in all_ch {
+          if !dispatch_list.iter().any(|(d, _)| d.key.kind == ch) {
+            let excl: Vec<MemberKey> = dispatch_list.iter().map(|(d, _)| d.key.clone()).collect();
+            let picked = Self::pick_auto_channel_locked(&st, &g_clone, &ch, &eligible, &excl)?;
+            st.last_assigned_ms.insert(picked.key.key_id(), now_ms());
+            dispatch_list.push((picked, Some(ch)));
+          }
+        }
+        if dispatch_list.is_empty() {
+          dispatch_list = eligible.iter().cloned().map(|m| (m, None)).collect();
+        }
+      }
+
+      let ts = now_ms();
+      let targets: Vec<MemberKey> = dispatch_list.iter().map(|(m, _)| m.key.clone()).collect();
+      st.store.group_chats[g_idx].messages.push(GroupChatMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: "user".into(),
+        sender: None,
+        sender_name: "我".into(),
+        content: content.clone(),
+        created_at_ms: ts,
+        status: "done".into(),
+        targets,
+        error: None,
+        stage_label: if eff_rounds >= 2 { Some(format!("托管讨论 {eff_rounds} 轮")) } else { None },
+        hop_depth: 0,
+        auto_routed_channel: None,
+        attachments: attachments.clone(),
+        quote: clean_quote.clone(),
+      });
+
+      let total = dispatch_list.len();
+      let mut jobs: Vec<(EligibleMember, String, Option<String>)> = Vec::new();
+      for (idx, (m, auto_ch)) in dispatch_list.into_iter().enumerate() {
+        let stage = if g_clone.workflow_mode == "commander" && total >= 2 {
+          if idx == 0 { Some("指挥官派活".into()) } else { Some("专家执行".into()) }
+        } else if g_clone.workflow_mode == "review" && total >= 2 {
+          if idx == 0 { Some("方案初稿".into()) }
+          else if idx == total - 1 && total >= 3 { Some("综合定稿".into()) }
+          else { Some("交叉评审".into()) }
+        } else if eff_rounds >= 2 {
+          Some(format!("托管讨论 1/{eff_rounds}"))
+        } else {
+          None
+        };
+        let mid = uuid::Uuid::new_v4().to_string();
+        st.store.group_chats[g_idx].messages.push(GroupChatMessage {
+          id: mid.clone(),
+          role: "assistant".into(),
+          sender: Some(m.key.clone()),
+          sender_name: m.alias.clone(),
+          content: String::new(),
+          created_at_ms: ts + (idx as i64) + 1,
+          status: "queued".into(),
+          targets: vec![],
+          error: None,
+          stage_label: stage,
+          hop_depth: 0,
+          auto_routed_channel: auto_ch.clone(),
+          attachments: vec![],
+          quote: None,
+        });
+        jobs.push((m, mid, auto_ch));
+      }
+      // Reserve parallel / a2a Muse members upfront so same_proxy_warm_limit cannot evict a peer before it marks itself busy
+      let reserved: Vec<String> = if g_clone.workflow_mode != "review" && g_clone.workflow_mode != "commander" {
+        let ks: Vec<String> = jobs
+          .iter()
+          .filter(|(m, _, _)| m.key.kind == "muse")
+          .map(|(m, _, _)| m.key.key_id())
+          .collect();
+        Self::retain_group_members_locked(&mut st, &ks);
+        ks
+      } else {
+        Vec::new()
+      };
+      let (gen, flag, notify) = Self::get_group_cancel_token_locked(&mut st, &group_id);
+      (g_clone.workflow_mode, jobs, gen, flag, notify, eff_rounds, reserved)
+    };
+    let snap = self.persist_and_emit(app).await;
+
+    let mgr = Arc::clone(self);
+    let app_c = app.clone();
+    if workflow_mode == "commander" && jobs.len() >= 2 {
+      tauri::async_runtime::spawn(async move {
+        let participants: Vec<(EligibleMember, Option<String>)> = jobs.iter().map(|(m, _, ch)| (m.clone(), ch.clone())).collect();
+        let round1 = mgr.run_commander_pipeline(&app_c, &group_id, &prompt_text, jobs, &attachments, run_gen, &cancel_flag, &cancel_notify).await;
+        if total_rounds >= 2 && !round1.is_empty() && !mgr.is_group_run_cancelled(&group_id, run_gen, &cancel_flag).await {
+          mgr.run_extra_discussion_rounds(&app_c, &group_id, &prompt_text, participants, round1, total_rounds, run_gen, &cancel_flag, &cancel_notify).await;
+        }
+      });
+    } else if workflow_mode == "review" && jobs.len() >= 2 {
+      tauri::async_runtime::spawn(async move {
+        let participants: Vec<(EligibleMember, Option<String>)> = jobs.iter().map(|(m, _, ch)| (m.clone(), ch.clone())).collect();
+        let round1 = mgr.run_review_pipeline(&app_c, &group_id, &prompt_text, jobs, &attachments, run_gen, &cancel_flag, &cancel_notify).await;
+        if total_rounds >= 2 && !round1.is_empty() && !mgr.is_group_run_cancelled(&group_id, run_gen, &cancel_flag).await {
+          mgr.run_extra_discussion_rounds(&app_c, &group_id, &prompt_text, participants, round1, total_rounds, run_gen, &cancel_flag, &cancel_notify).await;
+        }
+      });
+    } else if workflow_mode == "a2a_relay" {
+      let visited: Vec<MemberKey> = jobs.iter().map(|(m, _, _)| m.key.clone()).collect();
+      tauri::async_runtime::spawn(async move {
+        let mut handles = Vec::new();
+        for (member, msg_id, auto_ch) in jobs {
+          let m_c = Arc::clone(&mgr);
+          let a_c = app_c.clone();
+          let gid_c = group_id.clone();
+          let raw_c = prompt_text.clone();
+          let att_c = attachments.clone();
+          let vis_c = visited.clone();
+          let flag_c = Arc::clone(&cancel_flag);
+          let notify_c = Arc::clone(&cancel_notify);
+          handles.push(tauri::async_runtime::spawn(async move {
+            m_c.run_a2a_chain(&a_c, &gid_c, member, &msg_id, &raw_c, 0, vis_c, auto_ch, &att_c, run_gen, &flag_c, &notify_c).await;
+          }));
+        }
+        for h in handles {
+          let _ = h.await;
+        }
+        if !reserved_muse_keys.is_empty() {
+          let mut st = mgr.inner.lock().await;
+          Self::release_group_members_locked(&app_c, &mut st, &reserved_muse_keys);
+        }
+      });
+    } else {
+      tauri::async_runtime::spawn(async move {
+        let participants: Vec<(EligibleMember, Option<String>)> = jobs.iter().map(|(m, _, ch)| (m.clone(), ch.clone())).collect();
+        let mut handles = Vec::new();
+        for (member, msg_id, auto_ch) in jobs {
+          let m_c = Arc::clone(&mgr);
+          let a_c = app_c.clone();
+          let gid_c = group_id.clone();
+          let raw_c = prompt_text.clone();
+          let att_c = attachments.clone();
+          let flag_c = Arc::clone(&cancel_flag);
+          let notify_c = Arc::clone(&cancel_notify);
+          handles.push(tauri::async_runtime::spawn(async move {
+            m_c
+              .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch, &att_c, run_gen, &flag_c, &notify_c)
+              .await
+              .map(|(m, r)| (m.alias, r))
+          }));
+        }
+        let mut round1 = Vec::new();
+        for h in handles {
+          if let Ok(Some(pair)) = h.await {
+            round1.push(pair);
+          }
+        }
+        if !reserved_muse_keys.is_empty() {
+          let mut st = mgr.inner.lock().await;
+          Self::release_group_members_locked(&app_c, &mut st, &reserved_muse_keys);
+        }
+        if total_rounds >= 2 && !round1.is_empty() && !mgr.is_group_run_cancelled(&group_id, run_gen, &cancel_flag).await {
+          mgr.run_extra_discussion_rounds(&app_c, &group_id, &prompt_text, participants, round1, total_rounds, run_gen, &cancel_flag, &cancel_notify).await;
+        }
+      });
+    }
+    Ok(snap)
+  }
+
+  async fn retry_group_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    message_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (member, raw_content, auto_ch, attachments, run_gen, cancel_flag, cancel_notify) = {
+      let mut st = self.inner.lock().await;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let m_idx = st.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .position(|m| m.id == message_id && m.role == "assistant")
+        .ok_or("未找到可重试消息")?;
+      let sender = st.store.group_chats[g_idx].messages[m_idx].sender.clone().ok_or("缺少发送者")?;
+      let alias = st.store.group_chats[g_idx].messages[m_idx].sender_name.clone();
+      let auto_ch = st.store.group_chats[g_idx].messages[m_idx].auto_routed_channel.clone();
+      let orig_user = st.store.group_chats[g_idx].messages[..m_idx]
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .cloned();
+      let user_content = orig_user.as_ref().map(|m| m.content.clone()).unwrap_or_default();
+      let user_atts = orig_user.as_ref().map(|m| m.attachments.clone()).unwrap_or_default();
+      let user_quote = orig_user.as_ref().and_then(|m| m.quote.clone());
+      if user_content.is_empty() && user_atts.is_empty() {
+        return Err("缺少原始提问".into());
+      }
+      let prompt_text = Self::effective_group_prompt(&user_content, user_quote.as_ref(), !user_atts.is_empty());
+      st.store.group_chats[g_idx].messages[m_idx].status = "queued".into();
+      st.store.group_chats[g_idx].messages[m_idx].content.clear();
+      st.store.group_chats[g_idx].messages[m_idx].error = None;
+      let (gen, flag, notify) = Self::get_group_cancel_token_locked(&mut st, &group_id);
+      (EligibleMember { key: sender, alias }, prompt_text, auto_ch, user_atts, gen, flag, notify)
+    };
+    let snap = self.persist_and_emit(app).await;
+    let mgr = Arc::clone(self);
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let _ = mgr
+        .run_member_turn_with_failover(&app_c, &group_id, member, &message_id, &raw_content, None, 0, auto_ch, &attachments, run_gen, &cancel_flag, &cancel_notify)
+        .await;
+    });
+    Ok(snap)
+  }
+
+  async fn update_msg(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    status: Option<&str>,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    persist: bool,
+  ) {
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
+          if let Some(s) = status { m.status = s.into(); }
+          if let Some(c) = content { m.content = c; }
+          if let Some(e) = error { m.error = e; }
+        }
+      }
+    }
+    if persist {
+      self.persist_and_emit(app).await;
+    } else {
+      self.emit_snapshot(app).await;
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn run_commander_pipeline(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    raw_content: &str,
+    jobs: Vec<(EligibleMember, String, Option<String>)>,
+    attachments: &[GroupChatAttachment],
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) -> Vec<(String, String)> {
+    let commander_job = &jobs[0];
+    let worker_jobs = &jobs[1..];
+    let roles_map: HashMap<String, String> = {
+      let st = self.inner.lock().await;
+      st.store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .map(|g| {
+          g.member_roles
+            .iter()
+            .map(|r| (r.member.key_id(), r.role.trim().to_string()))
+            .collect()
+        })
+        .unwrap_or_default()
+    };
+    let peers: Vec<(String, String)> = worker_jobs
+      .iter()
+      .map(|(m, _, _)| (m.alias.clone(), roles_map.get(&m.key.key_id()).cloned().unwrap_or_default()))
+      .collect();
+    let dispatch_instr = build_commander_stage_instruction(
+      "dispatch",
+      &commander_job.0.alias,
+      &peers,
+      "",
+      "",
+      "",
+      &[],
+    );
+    let Some((cmd_m, plan_reply)) = self
+      .run_member_turn_with_failover(
+        app,
+        group_id,
+        commander_job.0.clone(),
+        &commander_job.1,
+        raw_content,
+        Some(&dispatch_instr),
+        0,
+        commander_job.2.clone(),
+        attachments,
+        run_gen,
+        cancel,
+        cancel_notify,
+      )
+      .await
+    else {
+      if !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        for rest in worker_jobs {
+          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("指挥官派活失败，专家任务已跳过".into())), true).await;
+        }
+      }
+      return vec![];
+    };
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return vec![(cmd_m.alias, plan_reply)];
+    }
+
+    let worker_muse_keys: Vec<String> = worker_jobs
+      .iter()
+      .filter(|(m, _, _)| m.key.kind == "muse")
+      .map(|(m, _, _)| m.key.key_id())
+      .collect();
+    if !worker_muse_keys.is_empty() {
+      let mut st = self.inner.lock().await;
+      Self::retain_group_members_locked(&mut st, &worker_muse_keys);
+    }
+
+    let mut handles = Vec::new();
+    for (wm, w_mid, w_ch) in worker_jobs.iter().cloned() {
+      let w_role = roles_map.get(&wm.key.key_id()).cloned().unwrap_or_default();
+      let exec_instr = build_commander_stage_instruction(
+        "execute",
+        &cmd_m.alias,
+        &peers,
+        &plan_reply,
+        &wm.alias,
+        &w_role,
+        &[],
+      );
+      let m_c = Arc::clone(self);
+      let a_c = app.clone();
+      let gid_c = group_id.to_string();
+      let raw_c = raw_content.to_string();
+      let att_c = attachments.to_vec();
+      let flag_c = Arc::clone(cancel);
+      let notify_c = Arc::clone(cancel_notify);
+      handles.push(tauri::async_runtime::spawn(async move {
+        m_c
+          .run_member_turn_with_failover(&a_c, &gid_c, wm, &w_mid, &raw_c, Some(&exec_instr), 0, w_ch, &att_c, run_gen, &flag_c, &notify_c)
+          .await
+          .map(|(m, r)| (m.alias, r))
+      }));
+    }
+    let mut worker_results = Vec::new();
+    for h in handles {
+      if let Ok(Some(pair)) = h.await {
+        worker_results.push(pair);
+      }
+    }
+    if !worker_muse_keys.is_empty() {
+      let mut st = self.inner.lock().await;
+      Self::release_group_members_locked(app, &mut st, &worker_muse_keys);
+    }
+
+    let mut all_replies = vec![(cmd_m.alias.clone(), plan_reply.clone())];
+    all_replies.extend(worker_results.iter().cloned());
+    if worker_results.is_empty() {
+      return all_replies;
+    }
+
+    let synth_mid = uuid::Uuid::new_v4().to_string();
+    let pushed = {
+      let mut st = self.inner.lock().await;
+      if cancel.load(Ordering::SeqCst)
+        || st.group_run_gen.get(group_id).copied().unwrap_or(0) != run_gen
+      {
+        false
+      } else if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.messages.push(GroupChatMessage {
+          id: synth_mid.clone(),
+          role: "assistant".into(),
+          sender: Some(cmd_m.key.clone()),
+          sender_name: cmd_m.alias.clone(),
+          content: String::new(),
+          created_at_ms: now_ms(),
+          status: "queued".into(),
+          targets: vec![],
+          error: None,
+          stage_label: Some("指挥官拍板".into()),
+          hop_depth: 0,
+          auto_routed_channel: commander_job.2.clone(),
+          attachments: vec![],
+          quote: None,
+        });
+        true
+      } else {
+        false
+      }
+    };
+    if !pushed {
+      return all_replies;
+    }
+    self.persist_and_emit(app).await;
+    let synth_instr = build_commander_stage_instruction(
+      "synthesize",
+      &cmd_m.alias,
+      &peers,
+      &plan_reply,
+      "",
+      "",
+      &worker_results,
+    );
+    if let Some((sm, sr)) = self
+      .run_member_turn_with_failover(app, group_id, cmd_m, &synth_mid, raw_content, Some(&synth_instr), 0, commander_job.2.clone(), &[], run_gen, cancel, cancel_notify)
+      .await
+    {
+      all_replies.push((sm.alias, sr));
+    }
+    all_replies
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn run_extra_discussion_rounds(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    raw_content: &str,
+    participants: Vec<(EligibleMember, Option<String>)>,
+    initial_replies: Vec<(String, String)>,
+    total_rounds: usize,
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) {
+    let mut prev_replies = initial_replies;
+    if total_rounds < 2 || participants.is_empty() {
+      return;
+    }
+    for round_idx in 2..=total_rounds {
+      if prev_replies.is_empty() {
+        break;
+      }
+      let (round_jobs, round_muse_keys) = {
+        let mut st = self.inner.lock().await;
+        if cancel.load(Ordering::SeqCst)
+          || st.group_run_gen.get(group_id).copied().unwrap_or(0) != run_gen
+        {
+          break;
+        }
+        let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+          break;
+        };
+        let ts = now_ms();
+        let mut rj = Vec::new();
+        for (i, (m, ch)) in participants.iter().enumerate() {
+          let mid = uuid::Uuid::new_v4().to_string();
+          g.messages.push(GroupChatMessage {
+            id: mid.clone(),
+            role: "assistant".into(),
+            sender: Some(m.key.clone()),
+            sender_name: m.alias.clone(),
+            content: String::new(),
+            created_at_ms: ts + (i as i64),
+            status: "queued".into(),
+            targets: vec![],
+            error: None,
+            stage_label: Some(format!("托管讨论 {round_idx}/{total_rounds}")),
+            hop_depth: 0,
+            auto_routed_channel: ch.clone(),
+            attachments: vec![],
+            quote: None,
+          });
+          rj.push((m.clone(), mid, ch.clone()));
+        }
+        let mkeys: Vec<String> = rj
+          .iter()
+          .filter(|(m, _, _)| m.key.kind == "muse")
+          .map(|(m, _, _)| m.key.key_id())
+          .collect();
+        Self::retain_group_members_locked(&mut st, &mkeys);
+        (rj, mkeys)
+      };
+      self.persist_and_emit(app).await;
+
+      let mut handles = Vec::new();
+      for (m, mid, ch) in round_jobs {
+        let instr = build_discussion_round_instruction(round_idx, total_rounds, &m.alias, &prev_replies);
+        let m_c = Arc::clone(self);
+        let a_c = app.clone();
+        let gid_c = group_id.to_string();
+        let raw_c = raw_content.to_string();
+        let flag_c = Arc::clone(cancel);
+        let notify_c = Arc::clone(cancel_notify);
+        handles.push(tauri::async_runtime::spawn(async move {
+          m_c
+            .run_member_turn_with_failover(&a_c, &gid_c, m, &mid, &raw_c, Some(&instr), 0, ch, &[], run_gen, &flag_c, &notify_c)
+            .await
+            .map(|(rm, rr)| (rm.alias, rr))
+        }));
+      }
+      let mut next_replies = Vec::new();
+      for h in handles {
+        if let Ok(Some(pair)) = h.await {
+          next_replies.push(pair);
+        }
+      }
+      if !round_muse_keys.is_empty() {
+        let mut st = self.inner.lock().await;
+        Self::release_group_members_locked(app, &mut st, &round_muse_keys);
+      }
+      prev_replies = next_replies;
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn run_review_pipeline(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    raw_content: &str,
+    jobs: Vec<(EligibleMember, String, Option<String>)>,
+    attachments: &[GroupChatAttachment],
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) -> Vec<(String, String)> {
+    let draft_job = &jobs[0];
+    let draft_instr = build_review_stage_instruction("draft", "", &draft_job.0.alias, &[]);
+    let Some((draft_m, draft_reply)) = self
+      .run_member_turn_with_failover(
+        app,
+        group_id,
+        draft_job.0.clone(),
+        &draft_job.1,
+        raw_content,
+        Some(&draft_instr),
+        0,
+        draft_job.2.clone(),
+        attachments,
+        run_gen,
+        cancel,
+        cancel_notify,
+      )
+      .await
+    else {
+      if !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        for rest in jobs.iter().skip(1) {
+          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("初稿失败，评审已跳过".into())), true).await;
+        }
+      }
+      return vec![];
+    };
+    let mut collected = vec![(draft_m.alias.clone(), draft_reply.clone())];
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return collected;
+    }
+    let has_synth = jobs.len() >= 3;
+    let crit_slice = if has_synth { &jobs[1..jobs.len() - 1] } else { &jobs[1..] };
+    let crit_instr = build_review_stage_instruction("critique", &draft_reply, &draft_m.alias, &[]);
+    let mut critiques = Vec::new();
+    for cj in crit_slice {
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return collected;
+      }
+      if let Some((cm, cr)) = self
+        .run_member_turn_with_failover(app, group_id, cj.0.clone(), &cj.1, raw_content, Some(&crit_instr), 0, cj.2.clone(), attachments, run_gen, cancel, cancel_notify)
+        .await
+      {
+        critiques.push((cm.alias.clone(), cr.clone()));
+        collected.push((cm.alias, cr));
+      }
+    }
+    if has_synth && !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      if let Some(synth_job) = jobs.last() {
+        let synth_instr = build_review_stage_instruction("synthesis", &draft_reply, &draft_m.alias, &critiques);
+        if let Some((sm, sr)) = self
+          .run_member_turn_with_failover(app, group_id, synth_job.0.clone(), &synth_job.1, raw_content, Some(&synth_instr), 0, synth_job.2.clone(), &[], run_gen, cancel, cancel_notify)
+          .await
+        {
+          collected.push((sm.alias, sr));
+        }
+      }
+    }
+    collected
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn run_a2a_chain<'a>(
+    self: &'a Arc<Self>,
+    app: &'a AppHandle,
+    group_id: &'a str,
+    member: EligibleMember,
+    msg_id: &'a str,
+    raw_content: &'a str,
+    hop_depth: i32,
+    visited: Vec<MemberKey>,
+    auto_ch: Option<String>,
+    attachments: &'a [GroupChatAttachment],
+    run_gen: u64,
+    cancel: &'a Arc<AtomicBool>,
+    cancel_notify: &'a Arc<Notify>,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return;
+      }
+      let atts = if hop_depth == 0 { attachments } else { &[] };
+      let Some((res_m, res_reply)) = self
+        .run_member_turn_with_failover(app, group_id, member, msg_id, raw_content, None, hop_depth, auto_ch, atts, run_gen, cancel, cancel_notify)
+        .await
+      else {
+        return;
+      };
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return;
+      }
+      let (eligible, max_hops) = {
+        let st = self.inner.lock().await;
+        let Some(g) = st.store.group_chats.iter().find(|g| g.id == group_id) else {
+          return;
+        };
+        (Self::eligible_members_locked(&st, g), g.max_relay_hops)
+      };
+      if hop_depth >= max_hops {
+        return;
+      }
+      let parsed = parse_at_mentions(&res_reply, &eligible);
+      let next_keys: Vec<MemberKey> = parsed
+        .keys
+        .into_iter()
+        .filter(|k| !visited.contains(k))
+        .take(2)
+        .collect();
+      for nk in next_keys {
+        let Some(next_m) = eligible.iter().find(|e| e.key == nk).cloned() else {
+          continue;
+        };
+        let next_mid = uuid::Uuid::new_v4().to_string();
+        let pushed = {
+          let mut st = self.inner.lock().await;
+          if cancel.load(Ordering::SeqCst)
+            || st.group_run_gen.get(group_id).copied().unwrap_or(0) != run_gen
+          {
+            false
+          } else if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+            g.messages.push(GroupChatMessage {
+              id: next_mid.clone(),
+              role: "assistant".into(),
+              sender: Some(next_m.key.clone()),
+              sender_name: next_m.alias.clone(),
+              content: String::new(),
+              created_at_ms: now_ms(),
+              status: "queued".into(),
+              targets: vec![],
+              error: None,
+              stage_label: Some(format!("A2A 接力 #{}", hop_depth + 1)),
+              hop_depth: hop_depth + 1,
+              auto_routed_channel: None,
+              attachments: vec![],
+              quote: None,
+            });
+            true
+          } else {
+            false
+          }
+        };
+        if !pushed {
+          return;
+        }
+        self.persist_and_emit(app).await;
+        let handoff = format!(
+          "前序成员「{}」向你接力：\n---\n{}\n---\n原始问题：{}",
+          res_m.alias,
+          res_reply.chars().take(3200).collect::<String>(),
+          raw_content
+        );
+        let mut next_visited = visited.clone();
+        next_visited.push(nk);
+        self
+          .run_a2a_chain(app, group_id, next_m, &next_mid, &handoff, hop_depth + 1, next_visited, None, &[], run_gen, cancel, cancel_notify)
+          .await;
+      }
+    })
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn run_member_turn_with_failover(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member: EligibleMember,
+    msg_id: &str,
+    raw_content: &str,
+    stage_instr: Option<&str>,
+    hop_depth: i32,
+    auto_ch: Option<String>,
+    attachments: &[GroupChatAttachment],
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) -> Option<(EligibleMember, String)> {
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    if let Some(reply) = self
+      .run_single_member_turn(app, group_id, &member, msg_id, raw_content, stage_instr, hop_depth, attachments, run_gen, cancel, cancel_notify)
+      .await
+    {
+      let mut st = self.inner.lock().await;
+      st.sticky_channel_account.insert(format!("{group_id}:{}", member.key.kind), member.key.clone());
+      st.cooldown_until_ms.remove(&member.key.key_id());
+      return Some((member, reply));
+    }
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    {
+      let mut st = self.inner.lock().await;
+      st.cooldown_until_ms.insert(member.key.key_id(), now_ms() + AUTO_ROUTE_COOLDOWN_MS);
+    }
+    let ch = auto_ch?;
+    let next_m = {
+      let mut st = self.inner.lock().await;
+      let g = st.store.group_chats.iter().find(|g| g.id == group_id)?.clone();
+      let eligible = Self::eligible_members_locked(&st, &g);
+      let picked = Self::pick_auto_channel_locked(&st, &g, &ch, &eligible, &[member.key.clone()]).ok()?;
+      st.last_assigned_ms.insert(picked.key.key_id(), now_ms());
+      if let Some(gr) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        if let Some(m) = gr.messages.iter_mut().find(|m| m.id == msg_id) {
+          m.sender = Some(picked.key.clone());
+          m.sender_name = picked.alias.clone();
+          m.status = "queued".into();
+          m.content.clear();
+          m.error = None;
+        }
+      }
+      picked
+    };
+    self.persist_and_emit(app).await;
+    if let Some(reply2) = self
+      .run_single_member_turn(app, group_id, &next_m, msg_id, raw_content, stage_instr, hop_depth, attachments, run_gen, cancel, cancel_notify)
+      .await
+    {
+      return Some((next_m, reply2));
+    }
+    None
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn run_single_member_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member: &EligibleMember,
+    msg_id: &str,
+    raw_content: &str,
+    stage_instr: Option<&str>,
+    hop_depth: i32,
+    attachments: &[GroupChatAttachment],
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) -> Option<String> {
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    let busy_key = member.key.key_id();
+    {
+      let mut st = self.inner.lock().await;
+      *st.in_flight_group_counts.entry(busy_key.clone()).or_insert(0) += 1;
+      st.busy_members.insert(busy_key.clone());
+    }
+    let mut acquired_active = false;
+    loop {
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        break;
+      }
+      let acquired = {
+        let mut st = self.inner.lock().await;
+        if !st.active_member_turns.contains(&busy_key) {
+          st.active_member_turns.insert(busy_key.clone());
+          true
+        } else {
+          false
+        }
+      };
+      if acquired {
+        acquired_active = true;
+        break;
+      }
+      tokio::select! {
+        _ = cancel_notify.notified() => break,
+        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+      }
+    }
+
+    let result = if acquired_active && !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      self
+        .execute_member_turn_inner(app, group_id, member, msg_id, raw_content, stage_instr, hop_depth, attachments, run_gen, cancel, cancel_notify)
+        .await
+    } else {
+      None
+    };
+
+    {
+      let mut st = self.inner.lock().await;
+      if acquired_active {
+        st.active_member_turns.remove(&busy_key);
+      }
+      if let Some(c) = st.in_flight_group_counts.get_mut(&busy_key) {
+        *c = c.saturating_sub(1);
+        if *c == 0 {
+          st.in_flight_group_counts.remove(&busy_key);
+          st.busy_members.remove(&busy_key);
+        }
+      }
+      Self::apply_layout_locked(app, &mut st);
+    }
+    result
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn execute_member_turn_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member: &EligibleMember,
+    msg_id: &str,
+    raw_content: &str,
+    stage_instr: Option<&str>,
+    hop_depth: i32,
+    attachments: &[GroupChatAttachment],
+    run_gen: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+  ) -> Option<String> {
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    let (prompts, fp, sync_key, ext_agent, adapter_overrides) = {
+      let st = self.inner.lock().await;
+      let g = st.store.group_chats.iter().find(|g| g.id == group_id)?.clone();
+      let eligible = Self::eligible_members_locked(&st, &g);
+      let role = g.member_roles.iter().find(|r| r.member == member.key).map(|r| r.role.as_str()).unwrap_or("");
+      let skills_fp = g.shared_skills.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect::<Vec<_>>().join(",");
+      let fp = format!("{}|{skills_fp}|{role}", g.shared_context);
+      let sync_key = format!("{group_id}|{}", member.key.key_id());
+      let include_k = member.key.kind != "muse" || st.group_context_synced.get(&sync_key).map(String::as_str) != Some(fp.as_str());
+      let prompts = build_group_member_prompt(&g, &member.key, &member.alias, &eligible, raw_content, stage_instr, include_k, hop_depth);
+      let ext = st.store.external_agents.iter().find(|e| e.id == member.key.id).cloned();
+      (prompts, fp, sync_key, ext, st.store.site_adapter_overrides.clone())
+    };
+
+    self.update_msg(app, group_id, msg_id, Some("sending"), None, Some(None), false).await;
+
+    if member.key.kind == "api" || member.key.kind == "cli" {
+      let Some(ext) = ext_agent else {
+        self.update_msg(app, group_id, msg_id, Some("error"), None, Some(Some("外部成员已被删除".into())), true).await;
+        return None;
+      };
+      let (tx_partial, mut rx_partial) = tokio::sync::mpsc::unbounded_channel::<String>();
+      let mgr_stream = Arc::clone(self);
+      let app_stream = app.clone();
+      let gid_stream = group_id.to_string();
+      let mid_stream = msg_id.to_string();
+      let cancel_stream = Arc::clone(cancel);
+      let stream_emitter = tauri::async_runtime::spawn(async move {
+        let mut last_sent = std::time::Instant::now() - Duration::from_millis(200);
+        while let Some(mut latest) = rx_partial.recv().await {
+          while let Ok(newer) = rx_partial.try_recv() {
+            latest = newer;
+          }
+          if cancel_stream.load(Ordering::SeqCst) {
+            break;
+          }
+          if last_sent.elapsed() >= Duration::from_millis(160) {
+            last_sent = std::time::Instant::now();
+            mgr_stream
+              .update_msg(&app_stream, &gid_stream, &mid_stream, Some("streaming"), Some(latest), None, false)
+              .await;
+          }
+        }
+      });
+
+      let mut last_partial = String::new();
+      let res = if ext.kind == "openai_api" {
+        match execute_openai_api_turn(&ext, &prompts.system_prompt, &prompts.user_prompt, attachments, cancel, cancel_notify, |partial| {
+          last_partial = partial.clone();
+          let _ = tx_partial.send(partial);
+        }).await {
+          Ok((reply, api_usage)) => {
+            let model_name = ext.model.as_deref().unwrap_or("default");
+            self.usage_tracker.record_byok(
+              "group_chat",
+              &ext.id,
+              &ext.name,
+              model_name,
+              api_usage,
+            );
+            Ok(reply)
+          }
+          Err(e) => Err(e),
+        }
+      } else {
+        execute_local_cli_turn(&ext, &prompts.combined_web_prompt, cancel, cancel_notify, |partial| {
+          last_partial = partial.clone();
+          let _ = tx_partial.send(partial);
+        }).await
+      };
+      drop(tx_partial);
+      let _ = stream_emitter.await;
+
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        if !last_partial.trim().is_empty() {
+          self.update_msg(app, group_id, msg_id, Some("stopped"), Some(last_partial), Some(None), true).await;
+        }
+        return None;
+      }
+      match res {
+        Ok(reply) => {
+          self.update_msg(app, group_id, msg_id, Some("done"), Some(reply.clone()), Some(None), true).await;
+          return Some(reply);
+        }
+        Err(e) if e == "__CANCELLED__" => {
+          if !last_partial.trim().is_empty() {
+            self.update_msg(app, group_id, msg_id, Some("stopped"), Some(last_partial), Some(None), true).await;
+          }
+          return None;
+        }
+        Err(e) => {
+          self.update_msg(app, group_id, msg_id, Some("error"), None, Some(Some(e)), true).await;
+          return None;
+        }
+      }
+    }
+
+    let label = match self.ensure_account_view(app, &member.key.id, false).await {
+      Ok(l) => l,
+      Err(e) => {
+        if !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+          self.update_msg(app, group_id, msg_id, Some("error"), None, Some(Some(e)), true).await;
+        }
+        return None;
+      }
+    };
+    let Some(wv) = app.get_webview(&label) else { return None };
+    let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+    for _ in 0..40 {
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return None;
+      }
+      if self.inner.lock().await.warm_pool.get(&member.key.id).map(|e| e.ready).unwrap_or(false) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+
+    let _ = Self::eval_json(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    let host = wv.url().ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "muse.ai".into());
+    let adapter = resolve_adapter_for_host(&adapter_overrides, &host);
+    let job_id = format!("job_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let send_js = muse_scripts::build_group_send_js(&adapter, &job_id, &prompts.combined_web_prompt, attachments);
+
+    let mut send_obj = Value::Null;
+    for attempt in 0..20 {
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return None;
+      }
+      if let Some(v) = Self::eval_json(&wv, &send_js).await {
+        let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+        let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("error").to_string();
+        send_obj = v;
+        if ok || (st != "no_composer" && st != "retry_soon") || attempt == 19 {
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    if send_obj.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+      let st = send_obj.get("status").and_then(|s| s.as_str()).unwrap_or("error");
+      let final_st = if st == "needs_auth" || st == "logged_out" { "needs_auth" } else { "error" };
+      let err = send_obj.get("error").and_then(|s| s.as_str()).unwrap_or("发送失败").to_string();
+      self.update_msg(app, group_id, msg_id, Some(final_st), None, Some(Some(err)), true).await;
+      return None;
+    }
+
+    {
+      self.inner.lock().await.group_context_synced.insert(sync_key, fp);
+    }
+    self.update_msg(app, group_id, msg_id, Some("streaming"), Some(String::new()), Some(None), false).await;
+
+    let poll_js = muse_scripts::build_group_poll_js(&adapter, &job_id, &member.alias);
+    let mut last_real = String::new();
+    let mut last_disp = String::new();
+    for _ in 0..400 {
+      tokio::time::sleep(Duration::from_millis(450)).await;
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        if !last_real.is_empty() {
+          self.update_msg(app, group_id, msg_id, Some("stopped"), Some(last_real), Some(None), true).await;
+        }
+        return None;
+      }
+      let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
+      if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+        return None;
+      }
+      let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
+      let transient = p.get("transient").and_then(|b| b.as_bool()).unwrap_or(false);
+      let txt = p.get("text").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+      if state == "streaming" {
+        if !transient && !txt.is_empty() {
+          last_real = txt.clone();
+          if txt != last_disp {
+            last_disp = txt.clone();
+            self.update_msg(app, group_id, msg_id, Some("streaming"), Some(txt), None, false).await;
+          }
+        } else if transient && last_real.is_empty() && !txt.is_empty() && txt != last_disp {
+          last_disp = txt.clone();
+          self.update_msg(app, group_id, msg_id, Some("streaming"), Some(txt), None, false).await;
+        }
+      } else if state == "done" {
+        let final_txt = if !txt.is_empty() { txt } else { last_real };
+        self.usage_tracker.record_muse_turn(
+          &member.key.id,
+          &member.alias,
+          &prompts.combined_web_prompt,
+          &final_txt,
+        );
+        self.update_msg(app, group_id, msg_id, Some("done"), Some(final_txt.clone()), Some(None), true).await;
+        return Some(final_txt);
+      } else {
+        let final_st = if state == "needs_auth" { "needs_auth" } else { "error" };
+        let err = p.get("error").and_then(|s| s.as_str()).unwrap_or("回复异常").to_string();
+        self.update_msg(app, group_id, msg_id, Some(final_st), Some(last_real), Some(Some(err)), true).await;
+        return None;
+      }
+    }
+    if self.is_group_run_cancelled(group_id, run_gen, cancel).await {
+      return None;
+    }
+    if !last_real.is_empty() {
+      self.update_msg(app, group_id, msg_id, Some("done"), Some(last_real.clone()), Some(None), true).await;
+      return Some(last_real);
+    }
+    self.update_msg(app, group_id, msg_id, Some("error"), Some(String::new()), Some(Some("等待回复超时".into())), true).await;
+    None
+  }
+
+  pub async fn set_relay_state(&self, app: &AppHandle, next: RelayState) {
+    {
+      let mut st = self.inner.lock().await;
+      st.relay_state = next;
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  pub async fn update_relay_state<F>(&self, app: &AppHandle, f: F)
+  where
+    F: FnOnce(&mut RelayState),
+  {
+    {
+      let mut st = self.inner.lock().await;
+      f(&mut st.relay_state);
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  pub async fn handle_relay_rpc(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    method: &str,
+    params: Value,
+  ) -> Result<Value, String> {
+    match method {
+      "relay.snapshot" => {
+        let st = self.inner.lock().await;
+        let acc_list: Vec<Value> = st
+          .store
+          .accounts
+          .iter()
+          .map(|acc| {
+            json!({
+              "id": acc.id,
+              "alias": acc.alias,
+              "email": acc.email,
+              "avatarUrl": acc.avatar_url,
+              "authState": acc.auth_state,
+              "botState": st.account_bot_states.get(&acc.id).cloned().unwrap_or_else(|| "idle".into()),
+              "quotaText": acc.quota_text,
+              "quotaPercent": acc.quota_percent,
+              "quotaDetail": acc.quota_detail,
+              "pinned": acc.pinned,
+              "tags": acc.tags,
+              "warm": st.warm_pool.get(&acc.id).map(|w| w.ready).unwrap_or(false),
+            })
+          })
+          .collect();
+        let grp_list: Vec<Value> = st
+          .store
+          .group_chats
+          .iter()
+          .map(|g| {
+            let members: Vec<Value> = g
+              .members
+              .iter()
+              .map(|m| {
+                let name = if m.kind == "muse" {
+                  st.store.accounts.iter().find(|a| a.id == m.id).map(|a| a.alias.clone()).unwrap_or_else(|| "Muse".into())
+                } else {
+                  st.store.external_agents.iter().find(|e| e.id == m.id).map(|e| e.name.clone()).unwrap_or_else(|| m.id.clone())
+                };
+                json!({ "kind": m.kind, "id": m.id, "name": name })
+              })
+              .collect();
+            let last_preview: String = g
+              .messages
+              .last()
+              .map(|m| m.content.trim().chars().take(80).collect())
+              .unwrap_or_default();
+            json!({
+              "id": g.id,
+              "name": g.name,
+              "workflowMode": g.workflow_mode,
+              "members": members,
+              "messageCount": g.messages.len(),
+              "lastPreview": last_preview,
+            })
+          })
+          .collect();
+        let qp_list: Vec<Value> = st
+          .store
+          .quick_prompts
+          .iter()
+          .map(|qp| json!({ "id": qp.id, "label": qp.label, "content": qp.content }))
+          .collect();
+        let host_name = std::env::var("COMPUTERNAME")
+          .or_else(|_| std::env::var("HOSTNAME"))
+          .unwrap_or_else(|_| "Windows PC".into());
+        Ok(json!({
+          "hostName": host_name,
+          "platform": "win32",
+          "appVersion": st.update_state.current_version,
+          "activeAccountId": st.active_account_id,
+          "accounts": acc_list,
+          "groups": grp_list,
+          "quickPrompts": qp_list,
+          "ts": now_ms(),
+        }))
+      }
+
+      "relay.getChat" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let label = self.ensure_account_view(app, acc_id, false).await?;
+        for _ in 0..24 {
+          let ready = self.inner.lock().await.warm_pool.get(acc_id).map(|e| e.ready).unwrap_or(false);
+          if ready {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let mut obj = json!({});
+        for attempt in 0..6 {
+          obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+            .await
+            .unwrap_or_else(|| json!({}));
+          let has_msgs = obj.get("messages").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+          let has_comp = obj.get("hasComposer").and_then(|v| v.as_bool()).unwrap_or(false);
+          let body_len = obj.get("bodyLen").and_then(|v| v.as_u64()).unwrap_or(0);
+          if has_msgs || (has_comp && body_len >= 80 && attempt >= 2) {
+            break;
+          }
+          if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+          }
+        }
+        let bot_state = self
+          .inner
+          .lock()
+          .await
+          .account_bot_states
+          .get(acc_id)
+          .cloned()
+          .unwrap_or_else(|| "idle".into());
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
+          "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
+          "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
+          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+        }))
+      }
+
+      "relay.loadEarlierChat" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::eval_json(&wv, muse_scripts::RELAY_SCROLL_EARLIER_JS).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let bot_state = self
+          .inner
+          .lock()
+          .await
+          .account_bot_states
+          .get(acc_id)
+          .cloned()
+          .unwrap_or_else(|| "idle".into());
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
+          "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
+          "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
+          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+        }))
+      }
+
+      "relay.sendChat" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+          return Err("消息内容不能为空".into());
+        }
+        let label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let overrides = self.inner.lock().await.store.site_adapter_overrides.clone();
+        let host = wv.url().ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "muse.ai".into());
+        let adapter = resolve_adapter_for_host(&overrides, &host);
+        let job_id = format!("relay_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let send_js = muse_scripts::build_group_send_js(&adapter, &job_id, text, &[]);
+        let mut ok_sent = false;
+        let mut last_err = "发送失败，请确认账号已登录且页面加载完成".to_string();
+        for attempt in 0..8 {
+          if let Some(v) = Self::eval_json(&wv, &send_js).await {
+            if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+              ok_sent = true;
+              break;
+            }
+            let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if let Some(e) = v.get("error").and_then(|s| s.as_str()) {
+              last_err = e.to_string();
+            }
+            if st != "no_composer" && st != "retry_soon" {
+              break;
+            }
+          }
+          if attempt < 7 {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+          }
+        }
+        if !ok_sent {
+          return Err(last_err);
+        }
+        {
+          self.inner.lock().await.account_bot_states.insert(acc_id.to_string(), "working".into());
+        }
+        self.emit_snapshot(app).await;
+        Ok(json!({ "sent": true, "accountId": acc_id }))
+      }
+
+      "relay.newChat" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let label = self.ensure_account_view(app, acc_id, false).await?;
+        if let Some(wv) = app.get_webview(&label) {
+          let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
+        }
+        Ok(json!({ "ok": true }))
+      }
+
+      "relay.listThreads" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let mut obj = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let need_open = obj
+          .get("threads")
+          .and_then(|v| v.as_array())
+          .map(|a| a.is_empty() || (a.len() == 1 && a[0].get("isSideChat").and_then(|b| b.as_bool()) != Some(true)))
+          .unwrap_or(true);
+        if need_open {
+          if let Some(op) = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS).await {
+            if op.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+              tokio::time::sleep(Duration::from_millis(550)).await;
+              if let Some(o2) = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS).await {
+                obj = o2;
+              }
+              if obj.get("threads").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(o3) = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS).await {
+                  obj = o3;
+                }
+              }
+            }
+          }
+        }
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
+          "threads": obj.get("threads").cloned().unwrap_or_else(|| json!([])),
+          "sideChats": obj.get("sideChats").cloned().unwrap_or_else(|| json!([])),
+          "spaces": obj.get("spaces").cloned().unwrap_or_else(|| json!([])),
+          "navTabs": obj.get("navTabs").cloned().unwrap_or_else(|| json!([])),
+          "newSideChatLabel": obj.get("newSideChatLabel").and_then(|v| v.as_str()).unwrap_or(""),
+          "newSpaceLabel": obj.get("newSpaceLabel").and_then(|v| v.as_str()).unwrap_or(""),
+        }))
+      }
+
+      "relay.listSpaces" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let mut obj = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let mut empty_spaces = obj.get("spaces").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true);
+        if empty_spaces {
+          let clicked_sp = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SPACES_JS)
+            .await
+            .and_then(|v| v.get("clicked").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+          if clicked_sp {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            if let Some(o2) = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS).await {
+              obj = o2;
+              empty_spaces = obj.get("spaces").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true);
+            }
+          }
+        }
+        if empty_spaces {
+          let clicked_side = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS)
+            .await
+            .and_then(|v| v.get("clicked").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+          if clicked_side {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            if let Some(o3) = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS).await {
+              obj = o3;
+            }
+          }
+        }
+        let view_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_SECTION_VIEW_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("空间"),
+          "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "spaces": obj.get("spaces").cloned().unwrap_or_else(|| json!([])),
+          "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
+          "actions": view_obj.get("actions").cloned().unwrap_or_else(|| json!([])),
+          "navTabs": obj.get("navTabs").cloned().or_else(|| view_obj.get("navTabs").cloned()).unwrap_or_else(|| json!([])),
+          "newSpaceLabel": obj.get("newSpaceLabel").and_then(|v| v.as_str()).unwrap_or(""),
+          "summaryText": view_obj.get("summaryText").and_then(|v| v.as_str()).unwrap_or(""),
+          "hasIframe": view_obj.get("hasIframe").and_then(|v| v.as_bool()).unwrap_or(false),
+        }))
+      }
+
+      "relay.openSpace" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let href = params.get("href").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let label_txt = params.get("label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        if href.is_some() || label_txt.is_some() {
+          let click_js = muse_scripts::build_relay_click_item_js(href, label_txt);
+          let mut ok_click = Self::eval_json(&wv, &click_js)
+            .await
+            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+          if !ok_click {
+            let clicked_sp = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SPACES_JS)
+              .await
+              .and_then(|v| v.get("clicked").and_then(|b| b.as_bool()))
+              .unwrap_or(false);
+            if !clicked_sp {
+              let _ = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ok_click = Self::eval_json(&wv, &click_js)
+              .await
+              .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+              .unwrap_or(false);
+          }
+          if !ok_click {
+            if let Some(h) = href {
+              if let Ok(u) = Url::parse(h) {
+                if let Some(host) = u.host_str() {
+                  if host == "muse.ai" || host.ends_with(".muse.ai") {
+                    let _ = wv.navigate(u);
+                  }
+                }
+              }
+            }
+          }
+          tokio::time::sleep(Duration::from_millis(700)).await;
+        } else {
+          tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut html_obj = json!({});
+        for attempt in 0..8 {
+          if let Some(o) = Self::eval_json(&wv, muse_scripts::RELAY_CAPTURE_SPACE_HTML_JS).await {
+            html_obj = o;
+            let tlen = html_obj.get("textLen").and_then(|v| v.as_u64()).unwrap_or(0);
+            if tlen >= 25 && attempt >= 1 {
+              break;
+            }
+          }
+          if attempt < 7 {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+          }
+        }
+        let view_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_SECTION_VIEW_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let chat_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        let title_str = label_txt
+          .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
+          .unwrap_or("空间");
+        let summary_str = html_obj
+          .get("summaryText")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.is_empty())
+          .or_else(|| view_obj.get("summaryText").and_then(|v| v.as_str()))
+          .unwrap_or("");
+        Ok(json!({
+          "accountId": acc_id,
+          "title": title_str,
+          "url": view_obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "tabs": view_obj.get("tabs").cloned().unwrap_or_else(|| json!([])),
+          "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
+          "actions": view_obj.get("actions").cloned().unwrap_or_else(|| json!([])),
+          "summaryText": summary_str,
+          "spaceHtml": html_obj.get("html").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceCss": html_obj.get("css").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceLinks": html_obj.get("links").cloned().unwrap_or_else(|| json!([])),
+          "spaceBaseUrl": html_obj.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "spaceHtmlClass": html_obj.get("htmlClass").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceHtmlTheme": html_obj.get("htmlTheme").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceHtmlStyle": html_obj.get("htmlStyle").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceIsFullDoc": html_obj.get("isFullDoc").and_then(|v| v.as_bool()).unwrap_or(false),
+          "visibleTextLen": html_obj.get("visibleTextLen").and_then(|v| v.as_u64()).unwrap_or(0),
+          "spaceBg": html_obj.get("bodyBg").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceColor": html_obj.get("bodyColor").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceSource": html_obj.get("sourceKind").and_then(|v| v.as_str()).unwrap_or("main"),
+          "hasIframe": view_obj.get("hasIframe").and_then(|v| v.as_bool()).unwrap_or(false),
+          "hasCrossOriginIframe": view_obj.get("hasCrossOriginIframe").and_then(|v| v.as_bool()).unwrap_or(false),
+          "cropRect": view_obj.get("cropRect").cloned().unwrap_or(serde_json::Value::Null),
+          "hasComposer": chat_obj.get("hasComposer").and_then(|v| v.as_bool()).unwrap_or(false),
+          "isGenerating": chat_obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false),
+          "messages": chat_obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+        }))
+      }
+
+      "relay.interactSpace" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("refresh").to_lowercase();
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let crop = params.get("cropRect");
+        let cx = crop.and_then(|c| c.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let cy = crop.and_then(|c| c.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let cw = crop.and_then(|c| c.get("w")).and_then(|v| v.as_f64()).unwrap_or(900.0);
+        let ch = crop.and_then(|c| c.get("h")).and_then(|v| v.as_f64()).unwrap_or(700.0);
+        if action == "clickact" {
+          let act_id = params.get("actId").and_then(|v| v.as_str()).unwrap_or("");
+          let act_lbl = params.get("label").and_then(|v| v.as_str()).unwrap_or("");
+          let js = muse_scripts::build_relay_click_act_js(act_id, act_lbl);
+          let _ = Self::eval_json(&wv, &js).await;
+          tokio::time::sleep(Duration::from_millis(600)).await;
+        } else if action == "tap" {
+          let rx = params.get("rx").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+          let ry = params.get("ry").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+          let js = muse_scripts::build_relay_tap_point_js(cx + rx * cw, cy + ry * ch);
+          let _ = Self::eval_json(&wv, &js).await;
+          tokio::time::sleep(Duration::from_millis(550)).await;
+        } else if action == "scroll" {
+          let dy = params.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(420.0);
+          let js = muse_scripts::build_relay_scroll_space_js(cx + cw * 0.5, cy + ch * 0.5, dy);
+          let _ = Self::eval_json(&wv, &js).await;
+          tokio::time::sleep(Duration::from_millis(350)).await;
+        } else {
+          tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let html_obj = Self::eval_json(&wv, muse_scripts::RELAY_CAPTURE_SPACE_HTML_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let view_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_SECTION_VIEW_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let chat_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        let title_str = params
+          .get("title")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+          .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
+          .unwrap_or("空间");
+        let summary_str = html_obj
+          .get("summaryText")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.is_empty())
+          .or_else(|| view_obj.get("summaryText").and_then(|v| v.as_str()))
+          .unwrap_or("");
+        Ok(json!({
+          "accountId": acc_id,
+          "title": title_str,
+          "url": view_obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "tabs": view_obj.get("tabs").cloned().unwrap_or_else(|| json!([])),
+          "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
+          "actions": view_obj.get("actions").cloned().unwrap_or_else(|| json!([])),
+          "summaryText": summary_str,
+          "spaceHtml": html_obj.get("html").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceCss": html_obj.get("css").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceLinks": html_obj.get("links").cloned().unwrap_or_else(|| json!([])),
+          "spaceBaseUrl": html_obj.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "spaceHtmlClass": html_obj.get("htmlClass").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceHtmlTheme": html_obj.get("htmlTheme").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceHtmlStyle": html_obj.get("htmlStyle").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceIsFullDoc": html_obj.get("isFullDoc").and_then(|v| v.as_bool()).unwrap_or(false),
+          "visibleTextLen": html_obj.get("visibleTextLen").and_then(|v| v.as_u64()).unwrap_or(0),
+          "spaceBg": html_obj.get("bodyBg").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceColor": html_obj.get("bodyColor").and_then(|v| v.as_str()).unwrap_or(""),
+          "spaceSource": html_obj.get("sourceKind").and_then(|v| v.as_str()).unwrap_or("main"),
+          "hasIframe": view_obj.get("hasIframe").and_then(|v| v.as_bool()).unwrap_or(false),
+          "hasCrossOriginIframe": view_obj.get("hasCrossOriginIframe").and_then(|v| v.as_bool()).unwrap_or(false),
+          "cropRect": view_obj.get("cropRect").cloned().unwrap_or(serde_json::Value::Null),
+          "hasComposer": chat_obj.get("hasComposer").and_then(|v| v.as_bool()).unwrap_or(false),
+          "isGenerating": chat_obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(false),
+          "messages": chat_obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+        }))
+      }
+
+      "relay.selectThread" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let href = params.get("href").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let label_txt = params.get("label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let prev_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        let click_js = muse_scripts::build_relay_click_item_js(href, label_txt);
+        let mut ok_click = Self::eval_json(&wv, &click_js)
+          .await
+          .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+          .unwrap_or(false);
+        if !ok_click {
+          if let Some(op) = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS).await {
+            if op.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+              tokio::time::sleep(Duration::from_millis(220)).await;
+              ok_click = Self::eval_json(&wv, &click_js)
+                .await
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            }
+          }
+        }
+        if !ok_click {
+          if let Some(h) = href {
+            if let Ok(u) = Url::parse(h) {
+              if let Some(host) = u.host_str() {
+                if host == "muse.ai" || host.ends_with(".muse.ai") {
+                  let _ = wv.navigate(u);
+                }
+              }
+            }
+          }
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        for _ in 0..5 {
+          let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+          if !cur_url.is_empty() && cur_url != prev_url {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        let bot_state = self.inner.lock().await.account_bot_states.get(acc_id).cloned().unwrap_or_else(|| "idle".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
+          "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
+          "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
+          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+        }))
+      }
+
+      "relay.navigateSection" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let section = params.get("section").and_then(|v| v.as_str()).unwrap_or("spaces").to_lowercase();
+        let custom_url = params.get("url").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let click_label = params.get("clickLabel").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+
+        if section == "focusdesktop" {
+          {
+            let mut st = self.inner.lock().await;
+            st.active_account_id = Some(acc_id.to_string());
+            st.store.last_active_account_id = Some(acc_id.to_string());
+            st.active_section = "accounts".into();
+          }
+          let _ = self.ensure_account_view(app, acc_id, true).await;
+          let _ = self.persist_and_emit(app).await;
+          return Ok(json!({ "ok": true, "section": section }));
+        }
+
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        match section.as_str() {
+          "reload" => {
+            let _ = wv.eval("location.reload();");
+            tokio::time::sleep(Duration::from_millis(900)).await;
+          }
+          "chat" => {
+            let _ = Self::eval_json(&wv, muse_scripts::RELAY_CLOSE_OVERLAY_JS).await;
+            if cur_url.contains("/spaces") || cur_url.contains("/settings") {
+              let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
+              tokio::time::sleep(Duration::from_millis(850)).await;
+            }
+          }
+          "spaces" => {
+            let _ = Self::eval_json(&wv, muse_scripts::RELAY_CLOSE_OVERLAY_JS).await;
+            if !cur_url.contains("/spaces") {
+              let js = muse_scripts::build_relay_click_item_js(Some("https://muse.ai/spaces"), Some("Spaces"));
+              let _ = Self::eval_json(&wv, &js).await;
+              tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+          }
+          "settings" => {
+            if let Some(op) = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_MUSE_SETTINGS_JS).await {
+              if op.get("needsSecondClick").and_then(|v| v.as_bool()) == Some(true) {
+                tokio::time::sleep(Duration::from_millis(420)).await;
+                let ok1 = Self::eval_json(&wv, &muse_scripts::build_relay_click_item_js(None, Some("设置")))
+                  .await
+                  .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                  .unwrap_or(false);
+                if !ok1 {
+                  let _ = Self::eval_json(&wv, &muse_scripts::build_relay_click_item_js(None, Some("Settings"))).await;
+                }
+              }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+          }
+          "openitem" => {
+            let js = muse_scripts::build_relay_click_item_js(custom_url, click_label);
+            let _ = Self::eval_json(&wv, &js).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+          }
+          _ => {
+            if let Some(u_str) = custom_url {
+              if let Ok(u) = Url::parse(u_str) {
+                if let Some(host) = u.host_str() {
+                  if host == "muse.ai" || host.ends_with(".muse.ai") {
+                    let _ = wv.navigate(u);
+                    tokio::time::sleep(Duration::from_millis(850)).await;
+                  }
+                }
+              }
+            }
+          }
+        }
+        let view_obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_SECTION_VIEW_JS)
+          .await
+          .unwrap_or_else(|| json!({}));
+        let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        Ok(json!({
+          "accountId": acc_id,
+          "section": section,
+          "isDialog": view_obj.get("isDialog").and_then(|v| v.as_bool()).unwrap_or(false),
+          "title": view_obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
+          "url": view_obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
+          "tabs": view_obj.get("tabs").cloned().unwrap_or_else(|| json!([])),
+          "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
+          "actions": view_obj.get("actions").cloned().unwrap_or_else(|| json!([])),
+          "navTabs": view_obj.get("navTabs").cloned().unwrap_or_else(|| json!([])),
+          "summaryText": view_obj.get("summaryText").and_then(|v| v.as_str()).unwrap_or(""),
+        }))
+      }
+
+      "relay.approvePending" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let label = self
+          .inner
+          .lock()
+          .await
+          .warm_pool
+          .get(acc_id)
+          .map(|e| e.webview_label.clone())
+          .ok_or("该账号尚未预热")?;
+        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let obj = Self::eval_json(&wv, muse_scripts::RELAY_APPROVE_PENDING_JS)
+          .await
+          .unwrap_or_else(|| json!({ "ok": true, "approved": false }));
+        if obj.get("approved").and_then(|v| v.as_bool()) == Some(true) {
+          self.inner.lock().await.account_bot_states.insert(acc_id.to_string(), "working".into());
+          self.emit_snapshot(app).await;
+        }
+        Ok(obj)
+      }
+
+      "relay.switchBest" => {
+        let current_id = params.get("currentAccountId").and_then(|v| v.as_str()).map(String::from);
+        let handoff = params.get("handoff").and_then(|v| v.as_bool()).unwrap_or(false);
+        let best = {
+          let st = self.inner.lock().await;
+          let mut cands: Vec<MuseAccountRecord> = st
+            .store
+            .accounts
+            .iter()
+            .filter(|a| a.auth_state != "logged_out" && (!handoff || Some(a.id.as_str()) != current_id.as_deref()))
+            .cloned()
+            .collect();
+          cands.sort_by(|a, b| {
+            let qa = evaluate_account_quota(a);
+            let qb = evaluate_account_quota(b);
+            qa.depleted
+              .cmp(&qb.depleted)
+              .then(qa.tier.cmp(&qb.tier))
+              .then(qa.effective_used_percent.cmp(&qb.effective_used_percent))
+          });
+          cands.into_iter().next().or_else(|| st.store.accounts.first().cloned())
+        }
+        .ok_or("暂无可用账号")?;
+
+        if handoff {
+          if let Some(src_id) = current_id {
+            let src_label = self.inner.lock().await.warm_pool.get(&src_id).map(|e| e.webview_label.clone());
+            if let Some(lbl) = src_label {
+              if let Some(src_wv) = app.get_webview(&lbl) {
+                if let Some(obj) = Self::eval_json(&src_wv, muse_scripts::RELAY_READ_CHAT_JS).await {
+                  if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
+                    let start = arr.len().saturating_sub(6);
+                    let tail: Vec<String> = arr[start..]
+                      .iter()
+                      .map(|m| {
+                        let role = if m.get("role").and_then(|v| v.as_str()) == Some("user") { "用户" } else { "Muse" };
+                        let txt: String = m.get("content").and_then(|v| v.as_str()).unwrap_or("").chars().take(600).collect();
+                        format!("[{role}] {txt}")
+                      })
+                      .collect();
+                    if !tail.is_empty() {
+                      let prompt = format!(
+                        "以下是我在上一个账号刚聊到一半的对话背景，请直接衔接继续：\n\n{}\n\n请先确认已理解上下文，准备继续下一步。",
+                        tail.join("\n")
+                      );
+                      if let Ok(dest_lbl) = self.ensure_account_view(app, &best.id, false).await {
+                        if let Some(dest_wv) = app.get_webview(&dest_lbl) {
+                          let js = muse_scripts::build_inject_composer_js(&prompt, false);
+                          let _ = Self::eval_json(&dest_wv, &js).await;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          let _ = self.ensure_account_view(app, &best.id, false).await;
+        }
+        Ok(json!({ "accountId": best.id, "alias": best.alias }))
+      }
+
+      "relay.getGroup" => {
+        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let st = self.inner.lock().await;
+        let g = st.store.group_chats.iter().find(|x| x.id == gid).ok_or("群聊不存在")?;
+        let members: Vec<Value> = g
+          .members
+          .iter()
+          .map(|m| {
+            let name = if m.kind == "muse" {
+              st.store.accounts.iter().find(|a| a.id == m.id).map(|a| a.alias.clone()).unwrap_or_else(|| "Muse".into())
+            } else {
+              st.store.external_agents.iter().find(|e| e.id == m.id).map(|e| e.name.clone()).unwrap_or_else(|| m.id.clone())
+            };
+            json!({ "kind": m.kind, "id": m.id, "name": name })
+          })
+          .collect();
+        let start = g.messages.len().saturating_sub(80);
+        let msgs: Vec<Value> = g.messages[start..]
+          .iter()
+          .map(|m| {
+            json!({
+              "id": m.id,
+              "role": m.role,
+              "senderName": m.sender_name,
+              "content": m.content,
+              "status": m.status,
+              "error": m.error,
+              "createdAtMs": m.created_at_ms,
+            })
+          })
+          .collect();
+        Ok(json!({
+          "id": g.id,
+          "name": g.name,
+          "workflowMode": g.workflow_mode,
+          "members": members,
+          "messageCount": g.messages.len(),
+          "lastPreview": "",
+          "messages": msgs,
+        }))
+      }
+
+      "relay.sendGroup" => {
+        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+          return Err("消息内容不能为空".into());
+        }
+        let payload = json!({ "groupId": gid, "content": text });
+        let _ = Box::pin(self.dispatch(app, "sendGroupMessage", vec![payload])).await?;
+        Ok(json!({ "ok": true }))
+      }
+
+      "relay.refreshQuota" => {
+        let ids: Vec<String> = self.inner.lock().await.warm_pool.keys().cloned().collect();
+        for id in ids {
+          self.probe_account_view(app, &id).await;
+        }
+        Ok(json!({ "ok": true }))
+      }
+
+      _ => Err(format!("未知 Relay 指令：{method}")),
+    }
+  }
+
+  // MARK: - Multi-Account Shared Relay Vault & Auto-Handoff
+
+  fn relay_vault_storage_key(cfg: &RelayVaultConfig, webdav: &WebDavConfig) -> String {
+    match cfg.storage_mode.as_str() {
+      "webdav" => format!("webdav:{}:{}", webdav.url, cfg.webdav_subdir),
+      "google_drive" => format!("gdrive:{}:{}", cfg.google_drive_folder_id, cfg.google_drive_folder_name),
+      _ => format!("local:{}", cfg.local_folder_path),
+    }
+  }
+
+  async fn mark_emergency_dispatched(&self, file_name: &str) {
+    let mut st = self.inner.lock().await;
+    if !st.dispatched_emergency_files.iter().any(|f| f == file_name) {
+      st.dispatched_emergency_files.push_back(file_name.to_string());
+      while st.dispatched_emergency_files.len() > 200 {
+        st.dispatched_emergency_files.pop_front();
+      }
+    }
+  }
+
+  async fn inject_text_with_wait(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_id: &str,
+    foreground: bool,
+    text: &str,
+    auto_submit: bool,
+    max_wait_ms: i64,
+  ) -> bool {
+    let _ = self.ensure_account_view(app, account_id, foreground).await;
+    let deadline = now_ms() + max_wait_ms;
+    while now_ms() <= deadline {
+      let (logged_out, ready) = {
+        let st = self.inner.lock().await;
+        let lo = st
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.id == account_id)
+          .map(|a| a.auth_state == "logged_out")
+          .unwrap_or(false);
+        let r = st.warm_pool.get(account_id).map(|e| e.ready).unwrap_or(false);
+        (lo, r)
+      };
+      if logged_out {
+        return false;
+      }
+      if ready && self.inject_text_to_account_internal(app, account_id, text, auto_submit).await {
+        return true;
+      }
+      tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    false
+  }
+
+  async fn inject_text_to_account_internal(
+    &self,
+    app: &AppHandle,
+    account_id: &str,
+    text: &str,
+    auto_submit: bool,
+  ) -> bool {
+    let label_opt = {
+      let st = self.inner.lock().await;
+      st.warm_pool.get(account_id).map(|e| e.webview_label.clone())
+    };
+    let Some(label) = label_opt else {
+      return false;
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return false;
+    };
+    let js = muse_scripts::build_inject_composer_js(text, auto_submit);
+    Self::eval_json(&wv, &js)
+      .await
+      .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+      .unwrap_or(false)
+  }
+
+  async fn extract_conversation_summary_for_account(&self, app: &AppHandle, account_id: &str) -> String {
+    let label_opt = {
+      let st = self.inner.lock().await;
+      st.warm_pool.get(account_id).map(|e| e.webview_label.clone())
+    };
+    let Some(label) = label_opt else {
+      return String::new();
+    };
+    let Some(wv) = app.get_webview(&label) else {
+      return String::new();
+    };
+    let mut obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+      .await
+      .unwrap_or(Value::Null);
+    let mut msgs = obj
+      .get("messages")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    if msgs.is_empty() {
+      obj = Self::eval_json(&wv, muse_scripts::EXPORT_CONVERSATION_JS)
+        .await
+        .unwrap_or(Value::Null);
+      msgs = obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    }
+    if msgs.is_empty() {
+      return String::new();
+    }
+    let start = msgs.len().saturating_sub(12);
+    let mut lines = Vec::new();
+    if let Some(title) = obj.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+      lines.push(format!("## {title}"));
+    }
+    if let Some(url) = obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+      lines.push(format!("> URL: {url}"));
+    }
+    lines.push(String::new());
+    for m in &msgs[start..] {
+      let role = m
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("msg")
+        .to_uppercase();
+      let content = m
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+      if content.is_empty() {
+        continue;
+      }
+      let short: String = content.chars().take(1200).collect();
+      lines.push(format!("**{role}**: {short}"));
+      lines.push(String::new());
+    }
+    lines.join("\n")
+  }
+
+  async fn run_relay_vault_backup(
+    &self,
+    app: &AppHandle,
+    only_account_id: Option<&str>,
+  ) -> Result<(usize, String, String), String> {
+    let (cfg, webdav, accounts, skills, agents, quick_prompts) = {
+      let st = self.inner.lock().await;
+      let accs: Vec<MuseAccountRecord> = match only_account_id {
+        Some(oid) => {
+          let found: Vec<_> = st.store.accounts.iter().filter(|a| a.id == oid).cloned().collect();
+          if found.is_empty() {
+            return Err("未找到指定账号".into());
+          }
+          found
+        }
+        None => st.store.accounts.clone(),
+      };
+      (
+        st.store.settings.relay_vault.clone(),
+        st.store.settings.webdav.clone(),
+        accs,
+        st.store.skills.clone(),
+        st.store.external_agents.clone(),
+        st.store.quick_prompts.clone(),
+      )
+    };
+    if accounts.is_empty() {
+      return Err("当前还没有可备份的 Muse 账号".into());
+    }
+    let ts = now_ms();
+    let mut last_target = String::new();
+    for acc in &accounts {
+      let soul = cfg
+        .account_profiles
+        .iter()
+        .find(|p| p.account_id == acc.id)
+        .map(|p| p.soul_md.as_str())
+        .unwrap_or("");
+      let conv = self.extract_conversation_summary_for_account(app, &acc.id).await;
+      let docs = relay_vault::build_account_vault_documents(
+        acc,
+        soul,
+        &skills,
+        &agents,
+        &quick_prompts,
+        &conv,
+      );
+      last_target = relay_vault::write_account_documents(&docs, &cfg, &webdav).await?;
+    }
+    let msg = format!(
+      "已将 {} 个账号的记忆与任务档案备份至共享库（{}）",
+      accounts.len(),
+      last_target
+    );
+    {
+      let mut st = self.inner.lock().await;
+      for acc in &accounts {
+        if let Some(prof) = st
+          .store
+          .settings
+          .relay_vault
+          .account_profiles
+          .iter_mut()
+          .find(|p| p.account_id == acc.id)
+        {
+          prof.last_backup_at_ms = Some(ts);
+        } else {
+          st.store
+            .settings
+            .relay_vault
+            .account_profiles
+            .push(RelayVaultAccountProfile {
+              account_id: acc.id.clone(),
+              soul_md: String::new(),
+              last_backup_at_ms: Some(ts),
+            });
+        }
+      }
+      st.relay_vault_status.last_backup_at_ms = Some(ts);
+      st.relay_vault_status.last_message = Some(msg.clone());
+      st.notice = Some(msg.clone());
+    }
+    Ok((accounts.len(), last_target, msg))
+  }
+
+  async fn run_emergency_handoff(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    source_account_id: &str,
+    explicit_target_id: Option<&str>,
+    reason: &str,
+  ) -> Result<(bool, Option<String>, Option<String>, String), String> {
+    let (cfg, webdav, source, next_acc, soul_md, skills_summary) = {
+      let st = self.inner.lock().await;
+      let source = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == source_account_id)
+        .cloned()
+        .ok_or_else(|| "未找到源账号".to_string())?;
+      let cfg = st.store.settings.relay_vault.clone();
+      let valid_chain: Vec<String> = cfg
+        .relay_chain_account_ids
+        .iter()
+        .filter(|cid| st.store.accounts.iter().any(|a| &a.id == *cid))
+        .cloned()
+        .collect();
+      let chain: Vec<String> = if valid_chain.is_empty() {
+        st.store.accounts.iter().map(|a| a.id.clone()).collect()
+      } else {
+        valid_chain
+      };
+      let next_acc = explicit_target_id
+        .and_then(|tid| {
+          st.store
+            .accounts
+            .iter()
+            .find(|a| a.id == tid && a.id != source.id && a.auth_state != "logged_out")
+            .cloned()
+        })
+        .or_else(|| {
+          relay_vault::pick_next_relay_account(
+            &chain,
+            Some(&source.id),
+            &[],
+            &st.store.accounts,
+            cfg.relay_threshold_remaining_pct,
+          )
+          .cloned()
+        });
+      let soul = cfg
+        .account_profiles
+        .iter()
+        .find(|p| p.account_id == source.id)
+        .map(|p| p.soul_md.clone())
+        .unwrap_or_default();
+      let skills_sum = st
+        .store
+        .skills
+        .iter()
+        .filter(|s| s.enabled)
+        .take(12)
+        .map(|s| format!("- {}: {}", s.name, s.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+      (cfg, st.store.settings.webdav.clone(), source, next_acc, soul, skills_sum)
+    };
+
+    let conv = self
+      .extract_conversation_summary_for_account(app, &source.id)
+      .await;
+    let ts = now_ms();
+    let short_id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    let slug = relay_vault::sanitize_vault_slug(&source.alias, &source.id);
+    let file_name = format!("handoff-{ts}-{slug}-{short_id}.md");
+    let md = relay_vault::build_emergency_handoff_markdown(
+      &short_id,
+      &source.id,
+      &source.alias,
+      next_acc.as_ref().map(|a| a.id.as_str()),
+      reason,
+      &soul_md,
+      &skills_summary,
+      &conv,
+      ts,
+    );
+    relay_vault::write_emergency_task(&file_name, &md, &cfg, &webdav).await?;
+
+    let Some(target) = next_acc else {
+      let msg = format!(
+        "已将「{}」的任务接力包写入 emergency-handoff/pending/{file_name}，暂未找到可用健康接棒账号，待后续扫描自动认领",
+        source.alias
+      );
+      let mut st = self.inner.lock().await;
+      st.relay_vault_status.last_message = Some(msg.clone());
+      st.notice = Some(msg.clone());
+      return Ok((false, None, Some(file_name), msg));
+    };
+
+    {
+      let mut st = self.inner.lock().await;
+      st.active_account_id = Some(target.id.clone());
+      st.store.last_active_account_id = Some(target.id.clone());
+      st.active_section = "accounts".into();
+    }
+    let _ = self.ensure_account_view(app, &target.id, true).await;
+    self.recompute_bounds(app).await;
+    let ok = self
+      .inject_text_with_wait(app, &target.id, true, &md, true, 12_000)
+      .await;
+    if ok {
+      self.mark_emergency_dispatched(&file_name).await;
+      let archive_warn = match relay_vault::archive_emergency_task(&file_name, &md, &cfg, &webdav).await {
+        Ok(()) => String::new(),
+        Err(e) => format!("（归档至 done/ 稍后重试：{e}）"),
+      };
+      let msg = format!(
+        "已将「{}」任务自动接力给「{}」{}",
+        source.alias,
+        target.alias,
+        if archive_warn.is_empty() { "并归档至 done/" } else { &archive_warn }
+      );
+      let mut st = self.inner.lock().await;
+      st.relay_vault_status.last_relay_at_ms = Some(ts);
+      st.relay_vault_status.last_message = Some(msg.clone());
+      st.notice = Some(msg.clone());
+      Ok((true, Some(target.alias), Some(file_name), msg))
+    } else {
+      let msg = format!(
+        "已写入紧急接力包 {file_name} 并切到「{}」，页面尚未就绪，下次扫描将继续认领",
+        target.alias
+      );
+      let mut st = self.inner.lock().await;
+      st.relay_vault_status.last_message = Some(msg.clone());
+      st.notice = Some(msg.clone());
+      Ok((false, Some(target.alias), Some(file_name), msg))
+    }
+  }
+
+  async fn run_emergency_scan(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    auto_dispatch: bool,
+  ) -> Result<(usize, usize, String), String> {
+    let ts = now_ms();
+    let (cfg, webdav, accounts, dispatched_snapshot) = {
+      let mut st = self.inner.lock().await;
+      st.relay_vault_last_scan_ms = ts;
+      (
+        st.store.settings.relay_vault.clone(),
+        st.store.settings.webdav.clone(),
+        st.store.accounts.clone(),
+        st.dispatched_emergency_files.iter().cloned().collect::<HashSet<_>>(),
+      )
+    };
+    let tasks = relay_vault::list_pending_emergency_tasks(&cfg, &webdav).await?;
+    let valid_chain: Vec<String> = cfg
+      .relay_chain_account_ids
+      .iter()
+      .filter(|cid| accounts.iter().any(|a| &a.id == *cid))
+      .cloned()
+      .collect();
+    let chain: Vec<String> = if valid_chain.is_empty() {
+      accounts.iter().map(|a| a.id.clone()).collect()
+    } else {
+      valid_chain
+    };
+
+    let mut remaining: Vec<RelayVaultEmergencyTask> = Vec::new();
+    let mut dispatched_count = 0usize;
+
+    for item in tasks {
+      if dispatched_snapshot.contains(&item.meta.file_name) {
+        if relay_vault::archive_emergency_task(
+          &item.meta.file_name,
+          &item.raw_markdown,
+          &cfg,
+          &webdav,
+        )
+        .await
+        .is_err()
+        {
+          remaining.push(item.meta);
+        }
+        continue;
+      }
+      if !auto_dispatch {
+        remaining.push(item.meta);
+        continue;
+      }
+      let exclude_vec: Vec<&str> = if item.meta.source_account_id.is_empty() {
+        vec![]
+      } else {
+        vec![item.meta.source_account_id.as_str()]
+      };
+      let target: Option<MuseAccountRecord> = if let Some(ref tid) = item.meta.target_account_id {
+        if let Some(explicit) = accounts
+          .iter()
+          .find(|a| &a.id == tid && a.auth_state != "logged_out")
+        {
+          if relay_vault::remaining_quota_percent(explicit)
+            .map(|r| r <= cfg.relay_threshold_remaining_pct)
+            .unwrap_or(false)
+          {
+            relay_vault::pick_next_relay_account(
+              &chain,
+              Some(&explicit.id),
+              &exclude_vec,
+              &accounts,
+              cfg.relay_threshold_remaining_pct,
+            )
+            .cloned()
+          } else {
+            Some(explicit.clone())
+          }
+        } else {
+          relay_vault::pick_next_relay_account(
+            &chain,
+            if item.meta.source_account_id.is_empty() {
+              None
+            } else {
+              Some(item.meta.source_account_id.as_str())
+            },
+            &exclude_vec,
+            &accounts,
+            cfg.relay_threshold_remaining_pct,
+          )
+          .cloned()
+        }
+      } else {
+        relay_vault::pick_next_relay_account(
+          &chain,
+          if item.meta.source_account_id.is_empty() {
+            None
+          } else {
+            Some(item.meta.source_account_id.as_str())
+          },
+          &exclude_vec,
+          &accounts,
+          cfg.relay_threshold_remaining_pct,
+        )
+        .cloned()
+      };
+
+      let Some(dest) = target else {
+        remaining.push(item.meta);
+        continue;
+      };
+      // Switch target to foreground on Windows so WebView2 renders composer cleanly (width >= 80)
+      {
+        let mut st = self.inner.lock().await;
+        st.active_account_id = Some(dest.id.clone());
+        st.store.last_active_account_id = Some(dest.id.clone());
+        st.active_section = "accounts".into();
+      }
+      let _ = self.ensure_account_view(app, &dest.id, true).await;
+      self.recompute_bounds(app).await;
+      let ok = self
+        .inject_text_with_wait(app, &dest.id, true, &item.raw_markdown, true, 12_000)
+        .await;
+      if ok {
+        self.mark_emergency_dispatched(&item.meta.file_name).await;
+        if relay_vault::archive_emergency_task(
+          &item.meta.file_name,
+          &item.raw_markdown,
+          &cfg,
+          &webdav,
+        )
+        .await
+        .is_err()
+        {
+          remaining.push(item.meta);
+        }
+        dispatched_count += 1;
+      } else {
+        remaining.push(item.meta);
+      }
+    }
+
+    let msg = if dispatched_count > 0 {
+      format!(
+        "扫描紧急文件夹完成：已自动认领并接力 {dispatched_count} 个任务，剩余 {} 个待处理",
+        remaining.len()
+      )
+    } else if remaining.is_empty() {
+      "扫描紧急文件夹完成：当前无待接力任务".into()
+    } else {
+      format!("发现 {} 个待接力任务", remaining.len())
+    };
+    let rem_len = remaining.len();
+    {
+      let mut st = self.inner.lock().await;
+      st.relay_vault_status.last_scan_at_ms = Some(ts);
+      if dispatched_count > 0 {
+        st.relay_vault_status.last_relay_at_ms = Some(now_ms());
+      }
+      st.relay_vault_status.pending_emergency_count = rem_len;
+      st.relay_vault_status.pending_tasks = remaining;
+      st.relay_vault_status.last_message = Some(msg.clone());
+      st.notice = Some(msg.clone());
+    }
+    Ok((rem_len, dispatched_count, msg))
+  }
+
+  fn maybe_auto_relay_for_account(
+    self: &Arc<Self>,
+    app: AppHandle,
+    acc: MuseAccountRecord,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+    let this = Arc::clone(self);
+    Box::pin(async move {
+      let now = now_ms();
+      let threshold = {
+        let mut st = this.inner.lock().await;
+        let thr = st.store.settings.relay_vault.relay_threshold_remaining_pct;
+        if let Some(rem) = relay_vault::remaining_quota_percent(&acc) {
+          if rem > thr + 5 {
+            st.relay_vault_latched_accounts.remove(&acc.id);
+          }
+        }
+        thr
+      };
+      let Ok(_permit) = this.relay_vault_sem.clone().try_acquire_owned() else {
+        return;
+      };
+      let should_run = {
+        let mut st = this.inner.lock().await;
+        let cfg = &st.store.settings.relay_vault;
+        if !cfg.enabled
+          || !cfg.auto_relay_enabled
+          || st.relay_vault_latched_accounts.contains(&acc.id)
+        {
+          false
+        } else if relay_vault::should_trigger_auto_relay(
+          &acc,
+          &cfg.relay_chain_account_ids,
+          cfg.relay_threshold_remaining_pct,
+          st.relay_vault_cooldowns.get(&acc.id).copied(),
+          now,
+        ) {
+          st.relay_vault_cooldowns.insert(acc.id.clone(), now);
+          st.relay_vault_latched_accounts.insert(acc.id.clone());
+          true
+        } else {
+          false
+        }
+      };
+      if !should_run {
+        return;
+      }
+      let rem = relay_vault::remaining_quota_percent(&acc).unwrap_or(0);
+      let reason = format!("自动限额监测：剩余额度 {rem}% ≤ 阈值 {threshold}%");
+      if this
+        .run_emergency_handoff(&app, &acc.id, None, &reason)
+        .await
+        .is_err()
+      {
+        this.inner.lock().await.relay_vault_latched_accounts.remove(&acc.id);
+      }
+      let _ = this.persist_and_emit(&app).await;
+    })
+  }
+
+  async fn tick_relay_vault_automation(self: &Arc<Self>, app: &AppHandle) {
+    let Ok(_permit) = self.relay_vault_sem.clone().try_acquire_owned() else {
+      return;
+    };
+    let (cfg, webdav, last_scan) = {
+      let st = self.inner.lock().await;
+      if !st.store.settings.relay_vault.enabled {
+        return;
+      }
+      (
+        st.store.settings.relay_vault.clone(),
+        st.store.settings.webdav.clone(),
+        st.relay_vault_last_scan_ms,
+      )
+    };
+
+    let mut dirty = false;
+    if cfg.daily_backup_enabled {
+      let (today, hour) = relay_vault::local_date_and_hour_now();
+      let before_key = Self::relay_vault_storage_key(&cfg, &webdav);
+      if cfg.last_daily_backup_date != today && hour >= cfg.daily_backup_hour {
+        if self.run_relay_vault_backup(app, None).await.is_ok() {
+          let mut st = self.inner.lock().await;
+          let after_key = Self::relay_vault_storage_key(
+            &st.store.settings.relay_vault,
+            &st.store.settings.webdav,
+          );
+          if after_key == before_key {
+            st.store.settings.relay_vault.last_daily_backup_date = today;
+          }
+          dirty = true;
+        }
+      }
+    }
+
+    let interval_ms = (cfg.emergency_scan_interval_mins.max(5) as i64) * 60 * 1000;
+    if cfg.auto_relay_enabled && now_ms() - last_scan >= interval_ms {
+      let _ = self.run_emergency_scan(app, true).await;
+      dirty = true;
+    }
+
+    if dirty {
+      let _ = self.persist_and_emit(app).await;
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn validates_safe_account_ids() {
+    assert!(is_safe_account_id("a1b2c3d4-e5f6-4789-abcd-0123456789ef"));
+    assert!(is_safe_account_id("legacy_acc_1"));
+    assert!(!is_safe_account_id(""));
+    assert!(!is_safe_account_id("../evil"));
+    assert!(!is_safe_account_id("foo/bar"));
+    assert!(!is_safe_account_id("foo\\bar"));
+    assert!(!is_safe_account_id("acc.with.dots"));
+  }
+
+  #[test]
+  fn remaps_all_group_chat_references_on_account_id_migration() {
+    let mut remapped = HashMap::new();
+    remapped.insert("../bad-id".to_string(), "safe-uuid-1".to_string());
+
+    let mut thread_bindings = HashMap::new();
+    thread_bindings.insert("muse:../bad-id".to_string(), "https://muse.ai/t/1".to_string());
+    thread_bindings.insert("api:ext-1".to_string(), "https://muse.ai/t/2".to_string());
+
+    let mut g = GroupChatRecord {
+      id: "g1".into(),
+      name: "Test Group".into(),
+      members: vec![
+        MemberKey { kind: "muse".into(), id: "../bad-id".into() },
+        MemberKey { kind: "api".into(), id: "../bad-id".into() },
+      ],
+      created_at_ms: 1,
+      messages: vec![GroupChatMessage {
+        id: "m1".into(),
+        role: "assistant".into(),
+        sender: Some(MemberKey { kind: "muse".into(), id: "../bad-id".into() }),
+        sender_name: "A".into(),
+        content: "hi".into(),
+        created_at_ms: 2,
+        status: "done".into(),
+        targets: vec![
+          MemberKey { kind: "muse".into(), id: "../bad-id".into() },
+          MemberKey { kind: "api".into(), id: "ext-1".into() },
+        ],
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        attachments: vec![],
+        quote: None,
+      }],
+      shared_context: String::new(),
+      shared_skills: vec![],
+      member_roles: vec![GroupMemberRole {
+        member: MemberKey { kind: "muse".into(), id: "../bad-id".into() },
+        role: "reviewer".into(),
+      }],
+      workflow_mode: "parallel".into(),
+      max_relay_hops: 2,
+      thread_bindings,
+    };
+
+    remap_group_chat_account_ids(&mut g, &remapped);
+
+    assert_eq!(g.members[0].id, "safe-uuid-1");
+    assert_eq!(g.members[1].id, "../bad-id"); // non-muse api member untouched
+    assert_eq!(g.member_roles[0].member.id, "safe-uuid-1");
+    assert_eq!(g.messages[0].sender.as_ref().unwrap().id, "safe-uuid-1");
+    assert_eq!(g.messages[0].targets[0].id, "safe-uuid-1");
+    assert_eq!(g.messages[0].targets[1].id, "ext-1");
+    assert_eq!(g.thread_bindings.get("muse:safe-uuid-1").map(String::as_str), Some("https://muse.ai/t/1"));
+    assert!(!g.thread_bindings.contains_key("muse:../bad-id"));
+    assert_eq!(g.thread_bindings.get("api:ext-1").map(String::as_str), Some("https://muse.ai/t/2"));
+  }
+}
