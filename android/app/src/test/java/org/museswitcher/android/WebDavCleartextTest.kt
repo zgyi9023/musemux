@@ -85,7 +85,7 @@ class WebDavCleartextTest {
         assertFalse(WebDavSync.isLocalOrLanHost("100.128.0.1"))
         assertFalse(WebDavSync.isLocalOrLanHost("172.32.0.1"))
         assertFalse(WebDavSync.isLocalOrLanHost("example.com"))
-        assertFalse(WebDavSync.isLocalOrLanHost("192.168.1.10"))
+        assertFalse(WebDavSync.isLocalOrLanHost("192.169.1.10"))
         assertFalse(WebDavSync.isLocalOrLanHost(""))
     }
 }

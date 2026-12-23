@@ -367,7 +367,7 @@ async fn handle_connection(
     send_json_error(
       &mut stream,
       503,
-      "Muse Switcher 本地代理未选定激活的第三方供应商，请先在 Muse Code 标签页启用一个供应商。",
+      "MuseMux 本地代理未选定激活的第三方供应商，请先在 Muse Code 标签页启用一个供应商。",
     )
     .await;
     return;

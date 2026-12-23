@@ -1,28 +1,30 @@
-# Muse Switcher — 免费公网加密中继（Cloudflare Worker）
+# MuseMux 远程中继（Cloudflare Worker + Durable Objects）
 
-如果手机和电脑**不在同一个 Wi-Fi**（例如出门用 4G/5G），可以 1 分钟将本目录部署到你自己的 Cloudflare 账号（**免费额度每天 10 万次请求**）。
+开源，随 MuseMux 发布（仓库 `relay-worker/`）。中继只转发端到端加密后的不透明帧，
+看不到对话、账号信息或 Cookie。协议与配对模型见 `docs/remote-relay.md`。
 
-中继只负责转发 **AES-256-GCM 端到端加密后的密文帧**，服务器看不到任何对话、账号信息或 Cookie。
+这是现有 `relay-worker` 的 v3：完全兼容旧版 PWA 客户端（无 `device` 参数的连接行为不变），
+新增 bound-device 支持：host 注册的设备需带 per-device relay token、未注册设备只能发配对握手帧、
+host 可用帧内 `to` 字段单播给指定设备、`/healthz` 健康检查别名。
 
-## 一键部署步骤
+## 部署（自己的 Cloudflare 账号，免费额度足够）
 
-> ⚠️ **注意**：必须先 `cd relay-worker` 进入本目录再执行命令！如果在仓库根目录直接运行，Wrangler 会报 `Could not detect a directory containing static files`。
+```bash
+cd relay-worker
+npx wrangler login
+npx wrangler deploy
+# 输出形如 https://musemux-relay.<your-subdomain>.workers.dev
+curl https://musemux-relay.<your-subdomain>.workers.dev/healthz
+```
 
-1. 在电脑终端进入本目录并登录 Cloudflare：
-   ```bash
-   cd relay-worker
-   npx wrangler login
-   ```
-2. 部署 Worker：
-   ```bash
-   npx wrangler deploy
-   ```
-3. 部署完成后终端会打印一个域名，例如：
-   `https://muse-switcher-relay.<your-subdomain>.workers.dev`
-4. 直接粘贴到桌面端 **「手机互联 → 公网加密中继」**（自动兼容 `https://` 与 `wss://`），点击 **「保存并连接」** 会自动执行 3 步实测（地址规范化 + `/health` 检测 + WebSocket 加密通道握手），绿勾通过后扫码即可在 4G/5G 外网畅聊！
+把该地址填入 MuseMux 桌面端「手机互联 → 公网加密中继」即可。
+不要把 account id、token 写进本目录任何文件。
 
-## 常见问题排查
+## 验证
 
-- **`Could not detect a directory containing static files`**：未进入 `relay-worker` 目录，请先运行 `cd relay-worker` 再执行 `npx wrangler deploy`。
-- **不确定是否部署成功**：把终端输出整段粘贴进桌面端「手机互联 → 部署报错一键排障」即可自动诊断并实测连通性。
-- **从旧版 v1 Worker 升级到 v2（推荐）**：新版 `worker.js` 支持 `Authorization: Bearer` 请求头鉴权（不再在 WebSocket URL 查询参数中暴露 `token`）、房间客户端上限与频控。已部署旧版 v1 的用户升级桌面端后会自动以兼容模式保持在线，拉取最新代码后在 `relay-worker` 目录重新执行一次 `npx wrangler deploy` 即可无缝切到 v2。
+```bash
+node test/relay-test.mjs https://musemux-relay.<your-subdomain>.workers.dev
+```
+
+覆盖：健康检查、同 room 转发、不同 room 隔离、host 离线错误、pending 设备隔离、
+allow/promote/单播/revoke 后 token 失效。

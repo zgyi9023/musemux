@@ -7,8 +7,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-val appVersionName: String = providers.gradleProperty("appVersionName").orElse("1.9.10").get()
-val appVersionCode: Int = providers.gradleProperty("appVersionCode").map { it.toInt() }.orElse(198).get()
+val appVersionName: String = providers.gradleProperty("appVersionName").orElse("1.12.1").get()
+val appVersionCode: Int = providers.gradleProperty("appVersionCode").map { it.toInt() }.orElse(11201).get()
 
 android {
     namespace = "org.museswitcher.android"
@@ -124,6 +124,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // QR decoding for remote pairing (Camera2 preview in RemoteQrScanner)
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")

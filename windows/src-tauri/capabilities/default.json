@@ -1,6 +1,6 @@
 {
   "identifier": "manager-local-only",
-  "description": "Grant Muse Switcher commands strictly to the local manager webview",
+  "description": "Grant MuseMux commands strictly to the local manager webview",
   "local": true,
   "windows": ["main", "manager"],
   "webviews": ["manager"],

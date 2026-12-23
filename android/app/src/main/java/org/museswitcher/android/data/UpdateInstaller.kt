@@ -58,7 +58,7 @@ object UpdateInstaller {
             }
             val req = Request.Builder()
                 .url(currentUrl)
-                .header("User-Agent", "MuseSwitcherAndroid/${BuildConfig.VERSION_NAME}")
+                .header("User-Agent", "MuseMuxAndroid/${BuildConfig.VERSION_NAME}")
                 .build()
             val resp = client.newCall(req).execute()
             if (resp.code in REDIRECT_CODES) {
@@ -111,8 +111,8 @@ object UpdateInstaller {
         val expectedSha256 = resolveExpectedSha256(info)
 
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val finalApk = File(updatesDir, "muse-switcher-update.apk")
-        val tmpApk = File(updatesDir, "muse-switcher-update.apk.tmp")
+        val finalApk = File(updatesDir, "musemux-update.apk")
+        val tmpApk = File(updatesDir, "musemux-update.apk.tmp")
         tmpApk.delete()
 
         val md = MessageDigest.getInstance("SHA-256")

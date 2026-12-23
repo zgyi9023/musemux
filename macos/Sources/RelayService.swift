@@ -6,8 +6,39 @@ import Network
 /// Built-in LAN HTTP server (hosting mobile PWA + `/api/rpc`) and optional
 /// remote E2EE WebSocket Relay client (Cloudflare Worker / custom WSS).
 final class RelayService: @unchecked Sendable {
-  typealias RpcHandler = @MainActor (_ method: String, _ params: [String: Any]) async -> (ok: Bool, data: Any?, error: String?)
+  typealias RpcHandler = @MainActor (_ method: String, _ params: [String: Any], _ caller: RelayCaller) async -> (ok: Bool, data: Any?, error: String?)
   typealias StateChangeHandler = @MainActor (_ state: RelayState) -> Void
+  typealias BoundDeviceEventHandler = @MainActor (_ event: BoundDeviceEvent) -> Void
+
+  // Bound-device pairing/session state (docs/remote-relay.md §5–§6).
+  // All queue-confined like the rest of this class.
+  private struct PairSession {
+    var pt: Data
+    var manualCode: String
+    var expiresAtMs: Int64
+    var attempts: Int
+    var payload: String
+  }
+  private struct PendingConfirm {
+    var deviceId: String
+    var idPub: String
+    var deviceName: String
+    var platform: String
+    var sas: String
+    var kC2H: SymmetricKey
+    var kH2C: SymmetricKey
+    var expiresAtMs: Int64
+  }
+  private struct BoundSession {
+    var deviceId: String
+    var kC2H: SymmetricKey
+    var kH2C: SymmetricKey
+    var recvSeq: UInt64 = 0
+    var sendSeq: UInt64 = 0
+    var createdAtMs: Int64
+    var decryptFailures: Int = 0
+    var generation = UUID()
+  }
 
   private let queue = DispatchQueue(label: "com.lucaisgrowing.muse-switcher.relay", qos: .userInitiated)
   private var listener: NWListener?
@@ -19,6 +50,7 @@ final class RelayService: @unchecked Sendable {
   private var state = RelayState.idle()
   private let rpcHandler: RpcHandler
   private let onStateChange: StateChangeHandler
+  private let onBoundDeviceEvent: BoundDeviceEventHandler
   private let mobileDistDir: URL
 
   // Remote WSS E2EE client state
@@ -34,14 +66,23 @@ final class RelayService: @unchecked Sendable {
   private var wsUsingLegacyV1Worker: Bool = false
   private var seenE2eeReplayKeys: [String: Int64] = [:]
 
+  // Bound-device state
+  private var hostIdentity: P256.Signing.PrivateKey?
+  private var pairSession: PairSession?
+  private var pendingConfirm: PendingConfirm?
+  private var boundSessions: [String: BoundSession] = [:]
+  private var allowSyncedGen: Int = -1
+
   init(
     mobileDistDir: URL,
     rpcHandler: @escaping RpcHandler,
-    onStateChange: @escaping StateChangeHandler
+    onStateChange: @escaping StateChangeHandler,
+    onBoundDeviceEvent: @escaping BoundDeviceEventHandler = { _ in }
   ) {
     self.mobileDistDir = mobileDistDir
     self.rpcHandler = rpcHandler
     self.onStateChange = onStateChange
+    self.onBoundDeviceEvent = onBoundDeviceEvent
   }
 
   func currentState() -> RelayState {
@@ -52,11 +93,26 @@ final class RelayService: @unchecked Sendable {
     queue.async { [weak self] in
       guard let self else { return }
       self.stopLocked()
+      self.clearBoundTransientLocked(clearPairSession: true)
       self.config = newConfig
       self.state = RelayState.idle(port: newConfig.port)
       guard newConfig.enabled else {
         self.publishStateLocked()
         return
+      }
+      // Host identity is created lazily on first manual enable only;
+      // while remote is off the Keychain is never touched.
+      var identityStatus: OSStatus = errSecSuccess
+      if self.hostIdentity == nil {
+        let loaded = HostIdentityStore.loadOrCreate()
+        self.hostIdentity = loaded.key
+        identityStatus = loaded.status
+      }
+      if let identity = self.hostIdentity {
+        self.state.hostDeviceId = RemoteCrypto.deviceId(
+          forIdPubDer: identity.publicKey.derRepresentation)
+      } else {
+        self.state.error = "无法访问钥匙串保存主机身份密钥（OSStatus \(identityStatus)），Android 设备绑定暂不可用（旧版扫码不受影响）；如弹出钥匙串授权请点「始终允许」"
       }
       self.startPathMonitorLocked()
       self.startLanServerLocked()
@@ -71,6 +127,7 @@ final class RelayService: @unchecked Sendable {
     queue.async { [weak self] in
       guard let self else { return }
       self.stopLocked()
+      self.clearBoundTransientLocked(clearPairSession: true)
       self.state = RelayState.idle(port: self.config.port)
       self.publishStateLocked()
     }
@@ -151,6 +208,7 @@ final class RelayService: @unchecked Sendable {
   }
 
   private func tearDownRemoteWsLocked() {
+    clearBoundTransientLocked(clearPairSession: false)
     wsActiveGen += 1
     wsPingTimer?.cancel()
     wsPingTimer = nil
@@ -285,6 +343,606 @@ final class RelayService: @unchecked Sendable {
     let encRoom = config.roomId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomId
     let encKey = config.e2eeKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.e2eeKey
     return "\(normBase)#relay=\(encRelay)&room=\(encRoom)&key=\(encKey)"
+  }
+
+  // MARK: - Bound Devices (Android pairing, e2ee2 sessions)
+
+  private var hostIdPubB64: String? {
+    hostIdentity.map { RemoteCrypto.b64urlEncode($0.publicKey.derRepresentation) }
+  }
+
+  private var hostDeviceIdStr: String? {
+    hostIdentity.map {
+      RemoteCrypto.deviceId(forIdPubDer: $0.publicKey.derRepresentation)
+    }
+  }
+
+  private func clearBoundTransientLocked(clearPairSession: Bool) {
+    boundSessions.removeAll()
+    pendingConfirm = nil
+    if clearPairSession { pairSession = nil }
+    state.pendingPairing = nil
+    state.boundOnlineDeviceIds = []
+    if clearPairSession {
+      state.androidPairPayload = nil
+      state.androidManualCode = nil
+      state.androidPairExpiresAtMs = nil
+    }
+  }
+
+  private func publishBoundOnlineLocked() {
+    state.boundOnlineDeviceIds = boundSessions.keys.sorted()
+  }
+
+  private func emitBoundEvent(_ event: BoundDeviceEvent) {
+    let cb = onBoundDeviceEvent
+    DispatchQueue.main.async { cb(event) }
+  }
+
+  func isRemoteConnected() -> Bool {
+    queue.sync { state.remoteConnected && wsTask != nil }
+  }
+
+  func hasBoundSessions() -> Bool {
+    queue.sync { !boundSessions.isEmpty }
+  }
+
+  /// Delete host identity (reset relay secrets): bound devices must
+  /// re-pair against the fresh identity minted on next enable.
+  func resetBoundIdentity() {
+    queue.sync {
+      HostIdentityStore.delete()
+      hostIdentity = nil
+      clearBoundTransientLocked(clearPairSession: true)
+      state.hostDeviceId = nil
+    }
+  }
+
+  /// Build the bare Android pairing payload (`musemux://pair?…`), which —
+  /// unlike the legacy PWA QR — does not depend on mobileBaseUrl.
+  /// Creates the one-time pairing session (128-bit pt, 5 min, 5 attempts).
+  private func buildAndroidPairPayloadLocked() -> String? {
+    guard config.enabled,
+          let norm = Self.normalizeRelayBaseUrl(config.relayUrl),
+          let identity = hostIdentity,
+          let hostId = hostDeviceIdStr else { return nil }
+    let pt = generateRandomBytes(16)
+    let expSec = Int64(Date().timeIntervalSince1970) + 300
+    let hfp = RemoteCrypto.fingerprint(forIdPubDer: identity.publicKey.derRepresentation)
+    func enc(_ v: String) -> String {
+      var allowed = CharacterSet.alphanumerics
+      allowed.insert(charactersIn: "-._~")
+      return v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+    }
+    let payload = "musemux://pair?v=2&relay=\(enc(norm.httpBase))&room=\(enc(config.roomId))"
+      + "&host=\(enc(hostId))&hfp=\(hfp)&pt=\(RemoteCrypto.b64urlEncode(pt))&exp=\(expSec)"
+    pairSession = PairSession(
+      pt: pt,
+      manualCode: RemoteCrypto.manualCode(pairingToken: pt),
+      expiresAtMs: expSec * 1000,
+      attempts: 0,
+      payload: payload)
+    pendingConfirm = nil
+    state.pendingPairing = nil
+    state.androidPairPayload = payload
+    state.androidManualCode = RemoteCrypto.groupedManualCode(pairSession!.manualCode)
+    state.androidPairExpiresAtMs = expSec * 1000
+    state.hostDeviceId = hostId
+    return payload
+  }
+
+  /// UI: "添加 Android 设备". Returns an error string, or nil on success
+  /// (payload/manual code then visible in RelayState for the QR card).
+  func startAndroidPairing() -> String? {
+    queue.sync {
+      guard config.enabled else { return "请先开启手机互联" }
+      guard !config.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return "请先填写并保存公网中继地址"
+      }
+      var identityStatus: OSStatus = errSecSuccess
+      if hostIdentity == nil {
+        let loaded = HostIdentityStore.loadOrCreate()
+        hostIdentity = loaded.key
+        identityStatus = loaded.status
+      }
+      guard hostIdentity != nil else {
+        return "无法访问钥匙串保存主机身份密钥（OSStatus \(identityStatus)），Android 设备绑定暂不可用；如弹出钥匙串授权请点「始终允许」"
+      }
+      guard state.remoteConnected, wsTask != nil else {
+        return "公网中继尚未连接成功，连接后再添加设备（请检查中继地址；workers.dev 的 WebSocket 可能被账号策略拦截，建议绑自定义域名）"
+      }
+      guard buildAndroidPairPayloadLocked() != nil else {
+        return "中继地址格式无效，无法生成配对码"
+      }
+      publishStateLocked()
+      return nil
+    }
+  }
+
+  func cancelAndroidPairing() {
+    queue.sync {
+      if let pending = pendingConfirm {
+        sendPairErrorLocked(deviceId: pending.deviceId, code: "pair_rejected",
+                            message: "配对已在电脑端取消", id: nil)
+      }
+      pairSession = nil
+      pendingConfirm = nil
+      state.androidPairPayload = nil
+      state.androidManualCode = nil
+      state.androidPairExpiresAtMs = nil
+      state.pendingPairing = nil
+      publishStateLocked()
+    }
+  }
+
+  /// UI: user compared SAS codes and confirmed binding on this Mac.
+  /// Registers the device, issues its per-device relay token via
+  /// relay-control allow+promote, then delivers the token inside e2ee2.
+  func confirmPendingPairing() -> String? {
+    queue.sync {
+      guard let pending = pendingConfirm else { return "没有等待确认的配对" }
+      guard nowMs() <= pending.expiresAtMs else {
+        pendingConfirm = nil
+        pairSession = nil
+        state.pendingPairing = nil
+        state.androidPairPayload = nil
+        state.androidManualCode = nil
+        state.androidPairExpiresAtMs = nil
+        publishStateLocked()
+        return "配对已超时，请重新生成配对码"
+      }
+      guard wsTask != nil, state.remoteConnected else {
+        return "公网中继已断开，无法完成绑定，请重连后重新配对"
+      }
+      let token = RemoteCrypto.b64urlEncode(generateRandomBytes(32))
+      let tokenHash = RemoteCrypto.sha256Hex(Data(token.utf8))
+      let now = nowMs()
+      let existing = config.devices.first(where: { $0.deviceId == pending.deviceId })
+      let record = BoundRelayDevice(
+        deviceId: pending.deviceId,
+        idPub: pending.idPub,
+        deviceName: pending.deviceName,
+        platform: pending.platform,
+        createdAtMs: existing?.createdAtMs ?? now,
+        lastSeenAtMs: now,
+        scope: "dispatch",
+        relayTokenHash: tokenHash)
+      config.devices.removeAll { $0.deviceId == pending.deviceId }
+      config.devices.append(record)
+      config.pairFailedAttempts = 0
+      emitBoundEvent(.registered(record))
+      emitBoundEvent(.pairFailedAttempts(0))
+
+      sendRelayControlLocked(op: "allow", device: pending.deviceId, tokenHash: tokenHash)
+      sendRelayControlLocked(op: "promote", device: pending.deviceId, tokenHash: nil)
+
+      boundSessions[pending.deviceId] = BoundSession(
+        deviceId: pending.deviceId, kC2H: pending.kC2H, kH2C: pending.kH2C,
+        createdAtMs: now)
+      let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+      let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+      sendBoundInnerLocked(deviceId: pending.deviceId, inner: [
+        "kind": "pair.accepted",
+        "deviceRelayToken": token,
+        "hostName": hostName,
+        "appVersion": appVersion,
+      ])
+
+      pendingConfirm = nil
+      pairSession = nil
+      state.pendingPairing = nil
+      state.androidPairPayload = nil
+      state.androidManualCode = nil
+      state.androidPairExpiresAtMs = nil
+      publishBoundOnlineLocked()
+      publishStateLocked()
+      return nil
+    }
+  }
+
+  func rejectPendingPairing() -> String? {
+    queue.sync {
+      guard let pending = pendingConfirm else { return "没有等待确认的配对" }
+      sendPairErrorLocked(deviceId: pending.deviceId, code: "pair_rejected",
+                          message: "电脑端已拒绝本次绑定", id: nil)
+      pendingConfirm = nil
+      pairSession = nil
+      state.pendingPairing = nil
+      state.androidPairPayload = nil
+      state.androidManualCode = nil
+      state.androidPairExpiresAtMs = nil
+      publishStateLocked()
+      return nil
+    }
+  }
+
+  /// Revoke one bound device. Returns true when the relay-control revoke
+  /// was sent over a live host socket; false means the caller should queue
+  /// it in pendingRelayRevokes for the next connection. Either way the
+  /// local registry/session are dropped immediately, so hs.hello from the
+  /// old token is refused here even before the relay forgets the allow.
+  func revokeBoundDevice(_ deviceId: String) -> Bool {
+    queue.sync {
+      config.devices.removeAll { $0.deviceId == deviceId }
+      boundSessions.removeValue(forKey: deviceId)
+      if pendingConfirm?.deviceId == deviceId {
+        pendingConfirm = nil
+        state.pendingPairing = nil
+      }
+      var sent = false
+      if wsTask != nil, state.remoteConnected {
+        sendRelayControlLocked(op: "revoke", device: deviceId, tokenHash: nil)
+        sent = true
+      }
+      publishBoundOnlineLocked()
+      publishStateLocked()
+      return sent
+    }
+  }
+
+  /// Push an e2ee2 event frame to every live bound session (§7.1).
+  func sendBoundEvent(event: String, data: [String: Any]) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      for deviceId in Array(self.boundSessions.keys) {
+        self.sendBoundInnerLocked(deviceId: deviceId, inner: [
+          "kind": "event", "event": event, "data": data,
+        ])
+      }
+    }
+  }
+
+  private func sendWsJsonLocked(_ obj: [String: Any]) {
+    guard let task = wsTask,
+          let data = try? JSONSerialization.data(withJSONObject: obj),
+          let text = String(data: data, encoding: .utf8) else { return }
+    task.send(.string(text)) { _ in }
+  }
+
+  private func sendRelayControlLocked(op: String, device: String, tokenHash: String?) {
+    var frame: [String: Any] = [
+      "type": "relay-control", "op": op, "device": device,
+      "id": "ctl_\(UUID().uuidString.prefix(8))",
+    ]
+    if let tokenHash { frame["tokenHash"] = tokenHash }
+    sendWsJsonLocked(frame)
+  }
+
+  /// On each fresh host connection, re-register device allows (relay may
+  /// have been redeployed / room reset) and flush queued revokes.
+  private func syncRelayAllowsLocked(gen: Int) {
+    guard allowSyncedGen != gen, wsTask != nil else { return }
+    allowSyncedGen = gen
+    if !config.pendingRelayRevokes.isEmpty {
+      for deviceId in config.pendingRelayRevokes {
+        sendRelayControlLocked(op: "revoke", device: deviceId, tokenHash: nil)
+      }
+      config.pendingRelayRevokes = []
+      emitBoundEvent(.pendingRevokesFlushed)
+    }
+    for device in config.devices
+    where device.relayTokenHash.count == 64
+      && device.relayTokenHash.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) {
+      sendRelayControlLocked(op: "allow", device: device.deviceId,
+                             tokenHash: device.relayTokenHash)
+    }
+  }
+
+  private func sendPairErrorLocked(deviceId: String, code: String, message: String, id: String?) {
+    var frame: [String: Any] = [
+      "v": 2, "type": "pair", "phase": "error",
+      "code": code, "message": message, "to": deviceId,
+    ]
+    if let hostId = hostDeviceIdStr { frame["from"] = hostId }
+    if let id { frame["id"] = id }
+    sendWsJsonLocked(frame)
+  }
+
+  /// Seal one inner JSON object to a bound session; allocates the next
+  /// h2c seq on the relay queue so nonces never repeat within a session.
+  private func sendBoundInnerLocked(deviceId: String, inner: [String: Any]) {
+    guard var session = boundSessions[deviceId],
+          let hostId = hostDeviceIdStr else { return }
+    if session.sendSeq >= 10_000 || nowMs() - session.createdAtMs > 3_600_000 {
+      boundSessions.removeValue(forKey: deviceId)
+      sendRelayControlLocked(op: "kick", device: deviceId, tokenHash: nil)
+      publishBoundOnlineLocked()
+      publishStateLocked()
+      return
+    }
+    session.sendSeq += 1
+    boundSessions[deviceId] = session
+    var payload = inner
+    let frameId = (inner["id"] as? String) ?? "m_\(UUID().uuidString.prefix(12))"
+    payload["id"] = frameId
+    payload["dir"] = "h2c"
+    payload["roomId"] = config.roomId
+    payload["seq"] = Int(session.sendSeq)
+    if payload["ts"] == nil { payload["ts"] = nowMs() }
+    guard let plain = try? JSONSerialization.data(withJSONObject: payload),
+          let sealed = RemoteCrypto.sealFrame(
+            plaintext: plain, key: session.kH2C, seq: session.sendSeq,
+            roomId: config.roomId, from: hostId, to: deviceId, id: frameId)
+    else { return }
+    sendWsJsonLocked([
+      "v": 2, "type": "e2ee2", "id": frameId,
+      "from": hostId, "to": deviceId,
+      "iv": sealed.iv, "ct": sealed.ct,
+    ])
+  }
+
+  // MARK: pair / hs handshake frames
+
+  private func handlePairFrameLocked(_ obj: [String: Any]) {
+    let phase = (obj["phase"] as? String) ?? ""
+    let frameId = obj["id"] as? String
+    guard phase == "hello" || phase == "hs.hello",
+          let deviceId = obj["deviceId"] as? String,
+          deviceId.count >= 16, deviceId.count <= 64,
+          let idPub = obj["idPub"] as? String,
+          let ephPub = obj["ephPub"] as? String,
+          let nonceC = obj["nonceC"] as? String,
+          let sigB64 = obj["sig"] as? String,
+          let tsNum = obj["ts"] as? NSNumber
+    else {
+      if let deviceId = obj["deviceId"] as? String {
+        sendPairErrorLocked(deviceId: deviceId, code: "pair_bad_proof",
+                            message: "握手帧不完整", id: frameId)
+      }
+      return
+    }
+    let ts = tsNum.int64Value
+    guard abs(nowMs() - ts) <= 90_000 else {
+      sendPairErrorLocked(deviceId: deviceId, code: "clock_skew",
+                          message: "手机与电脑系统时间偏差超过 90 秒", id: frameId)
+      return
+    }
+    guard let identity = hostIdentity, let hostId = hostDeviceIdStr,
+          let hostIdPub = hostIdPubB64 else {
+      sendPairErrorLocked(deviceId: deviceId, code: "pair_rejected",
+                          message: "电脑端主机身份不可用", id: frameId)
+      return
+    }
+    // Identity binding: deviceId must derive from the presented idPub,
+    // and the hello must be signed by that identity key.
+    guard let idPubDer = RemoteCrypto.b64urlDecode(idPub),
+          RemoteCrypto.deviceId(forIdPubDer: idPubDer) == deviceId,
+          let deviceKey = try? P256.Signing.PublicKey(derRepresentation: idPubDer),
+          let sigDer = RemoteCrypto.b64urlDecode(sigB64),
+          let signature = try? P256.Signing.ECDSASignature(derRepresentation: sigDer),
+          deviceKey.isValidSignature(
+            signature,
+            for: Data(RemoteCrypto.helloSigningString(
+              roomId: config.roomId, deviceId: deviceId, idPub: idPub,
+              ephPub: ephPub, nonceC: nonceC, ts: ts).utf8)),
+          let ephData = RemoteCrypto.b64urlDecode(ephPub), ephData.count == 65,
+          let peerEph = try? P256.KeyAgreement.PublicKey(x963Representation: ephData),
+          let nonceCData = RemoteCrypto.b64urlDecode(nonceC), nonceCData.count == 16
+    else {
+      sendPairErrorLocked(deviceId: deviceId, code: "identity_mismatch",
+                          message: "设备身份校验失败", id: frameId)
+      return
+    }
+
+    let deviceName = String(((obj["deviceName"] as? String) ?? "Android 设备")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .filter { !$0.isNewline && ($0.asciiValue ?? 32) >= 32 }
+      .prefix(64))
+    let platform = String(((obj["platform"] as? String) ?? "android")
+      .trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+
+    if phase == "hs.hello" {
+      guard let record = config.devices.first(where: { $0.deviceId == deviceId }) else {
+        sendPairErrorLocked(deviceId: deviceId, code: "device_revoked",
+                            message: "该设备未绑定或已被撤销，请在电脑端重新添加", id: frameId)
+        return
+      }
+      guard record.idPub == idPub else {
+        sendPairErrorLocked(deviceId: deviceId, code: "identity_mismatch",
+                            message: "设备身份与登记不一致", id: frameId)
+        return
+      }
+      guard let keys = makeWelcomeLocked(
+        phase: "hs.welcome", frameId: frameId, deviceId: deviceId, idPub: idPub,
+        ephPubC: ephPub, nonceC: nonceC, peerEph: peerEph,
+        identity: identity, hostId: hostId, hostIdPub: hostIdPub)
+      else { return }
+      boundSessions[deviceId] = BoundSession(
+        deviceId: deviceId, kC2H: keys.c2h, kH2C: keys.h2c, createdAtMs: nowMs())
+      if let idx = config.devices.firstIndex(where: { $0.deviceId == deviceId }) {
+        config.devices[idx].lastSeenAtMs = nowMs()
+      }
+      emitBoundEvent(.seen(deviceId: deviceId, atMs: nowMs()))
+      state.lastClientAtMs = nowMs()
+      publishBoundOnlineLocked()
+      publishStateLocked()
+      return
+    }
+
+    // phase == "hello": one-time pairing proof (ptMac or manual code).
+    guard var session = pairSession else {
+      sendPairErrorLocked(deviceId: deviceId, code: "pair_expired",
+                          message: "配对码不存在或已失效，请在电脑端重新生成", id: frameId)
+      return
+    }
+    if nowMs() > session.expiresAtMs {
+      pairSession = nil
+      state.androidPairPayload = nil
+      state.androidManualCode = nil
+      state.androidPairExpiresAtMs = nil
+      publishStateLocked()
+      sendPairErrorLocked(deviceId: deviceId, code: "pair_expired",
+                          message: "配对码已过期，请在电脑端重新生成", id: frameId)
+      return
+    }
+    if let pending = pendingConfirm, pending.deviceId != deviceId {
+      sendPairErrorLocked(deviceId: deviceId, code: "pair_rejected",
+                          message: "电脑端正在确认另一台设备，请稍后再试", id: frameId)
+      return
+    }
+    var proofOk = false
+    if let ptMacB64 = obj["ptMac"] as? String,
+       let got = RemoteCrypto.b64urlDecode(ptMacB64) {
+      let expected = RemoteCrypto.pairingTokenMac(
+        pt: session.pt, roomId: config.roomId, deviceId: deviceId,
+        ephPub: ephPub, nonceC: nonceC)
+      proofOk = RemoteCrypto.constantTimeEquals(got, expected)
+    } else if let manual = obj["manualCode"] as? String {
+      proofOk = RemoteCrypto.constantTimeEquals(
+        Data(RemoteCrypto.normalizeManualCode(manual).utf8),
+        Data(session.manualCode.utf8))
+    }
+    guard proofOk else {
+      session.attempts += 1
+      config.pairFailedAttempts += 1
+      emitBoundEvent(.pairFailedAttempts(config.pairFailedAttempts))
+      if session.attempts >= 5 {
+        pairSession = nil
+        state.androidPairPayload = nil
+        state.androidManualCode = nil
+        state.androidPairExpiresAtMs = nil
+        publishStateLocked()
+        sendPairErrorLocked(deviceId: deviceId, code: "pair_attempts_exceeded",
+                            message: "配对尝试次数过多，配对码已作废", id: frameId)
+      } else {
+        pairSession = session
+        sendPairErrorLocked(deviceId: deviceId, code: "pair_bad_proof",
+                            message: "配对码不正确", id: frameId)
+      }
+      return
+    }
+
+    guard let keys = makeWelcomeLocked(
+      phase: "welcome", frameId: frameId, deviceId: deviceId, idPub: idPub,
+      ephPubC: ephPub, nonceC: nonceC, peerEph: peerEph,
+      identity: identity, hostId: hostId, hostIdPub: hostIdPub)
+    else { return }
+    pendingConfirm = PendingConfirm(
+      deviceId: deviceId, idPub: idPub,
+      deviceName: deviceName.isEmpty ? "Android 设备" : deviceName,
+      platform: platform.isEmpty ? "android" : platform,
+      sas: keys.sas, kC2H: keys.c2h, kH2C: keys.h2c,
+      expiresAtMs: min(session.expiresAtMs, nowMs() + 180_000))
+    state.pendingPairing = RelayPendingPairing(
+      deviceId: deviceId,
+      deviceName: pendingConfirm!.deviceName,
+      platform: pendingConfirm!.platform,
+      sas: keys.sas,
+      expiresAtMs: pendingConfirm!.expiresAtMs)
+    state.lastClientAtMs = nowMs()
+    publishStateLocked()
+  }
+
+  /// ECDH + welcome frame; returns session keys and the SAS code.
+  private func makeWelcomeLocked(
+    phase: String, frameId: String?, deviceId: String, idPub: String,
+    ephPubC: String, nonceC: String, peerEph: P256.KeyAgreement.PublicKey,
+    identity: P256.Signing.PrivateKey, hostId: String, hostIdPub: String
+  ) -> (c2h: SymmetricKey, h2c: SymmetricKey, sas: String)? {
+    let ephPriv = P256.KeyAgreement.PrivateKey()
+    let ephPubH = RemoteCrypto.b64urlEncode(ephPriv.publicKey.x963Representation)
+    let nonceH = RemoteCrypto.b64urlEncode(generateRandomBytes(16))
+    guard let shared = try? ephPriv.sharedSecretFromKeyAgreement(with: peerEph)
+    else { return nil }
+    var sharedData = shared.withUnsafeBytes { Data($0) }
+    if sharedData.count < 32 {
+      sharedData = Data(count: 32 - sharedData.count) + sharedData
+    } else if sharedData.count > 32 {
+      sharedData = sharedData.suffix(32)
+    }
+    let transcript = RemoteCrypto.transcript(
+      roomId: config.roomId, deviceId: deviceId, hostDeviceId: hostId,
+      idPub: idPub, hostIdPub: hostIdPub,
+      ephPubC: ephPubC, ephPubH: ephPubH, nonceC: nonceC, nonceH: nonceH)
+    let keys = RemoteCrypto.sessionKeys(sharedSecret: sharedData, transcript: transcript)
+    let ts = nowMs()
+    guard let sig = try? identity.signature(
+      for: Data(RemoteCrypto.welcomeSigningString(
+        roomId: config.roomId, hostDeviceId: hostId, hostIdPub: hostIdPub,
+        ephPub: ephPubH, nonceH: nonceH, ts: ts).utf8))
+    else { return nil }
+    var frame: [String: Any] = [
+      "v": 2, "type": "pair", "phase": phase,
+      "hostDeviceId": hostId, "hostIdPub": hostIdPub,
+      "ephPub": ephPubH, "nonceH": nonceH, "ts": ts,
+      "sig": RemoteCrypto.b64urlEncode(sig.derRepresentation),
+      "from": hostId, "to": deviceId,
+    ]
+    if let frameId { frame["id"] = frameId }
+    sendWsJsonLocked(frame)
+    return (keys.c2h, keys.h2c, RemoteCrypto.sasCode(transcript: transcript))
+  }
+
+  // MARK: e2ee2 data frames
+
+  private func handleE2ee2FrameLocked(_ obj: [String: Any]) {
+    guard let frameId = obj["id"] as? String,
+          let from = obj["from"] as? String,
+          let to = obj["to"] as? String,
+          let ivB64 = obj["iv"] as? String,
+          let ctB64 = obj["ct"] as? String,
+          let hostId = hostDeviceIdStr, to == hostId,
+          var session = boundSessions[from]
+    else { return }
+    if nowMs() - session.createdAtMs > 3_600_000 || session.recvSeq >= 10_000 {
+      boundSessions.removeValue(forKey: from)
+      sendRelayControlLocked(op: "kick", device: from, tokenHash: nil)
+      publishBoundOnlineLocked()
+      publishStateLocked()
+      return
+    }
+    guard let opened = RemoteCrypto.openFrame(
+      ivB64: ivB64, ctB64: ctB64, key: session.kC2H,
+      roomId: config.roomId, from: from, to: to, id: frameId)
+    else {
+      session.decryptFailures += 1
+      if session.decryptFailures >= 5 {
+        boundSessions.removeValue(forKey: from)
+        sendRelayControlLocked(op: "kick", device: from, tokenHash: nil)
+        publishBoundOnlineLocked()
+        publishStateLocked()
+      } else {
+        boundSessions[from] = session
+      }
+      return
+    }
+    guard opened.seq > session.recvSeq,
+          let req = try? JSONSerialization.jsonObject(with: opened.plaintext) as? [String: Any],
+          (req["id"] as? String) == frameId,
+          (req["dir"] as? String) == "c2h",
+          (req["roomId"] as? String) == config.roomId,
+          ((req["seq"] as? NSNumber)?.uint64Value) == opened.seq,
+          let method = req["method"] as? String
+    else { return }
+    if let tsNum = req["ts"] as? NSNumber, abs(nowMs() - tsNum.int64Value) > 90_000 {
+      session.recvSeq = opened.seq
+      boundSessions[from] = session
+      sendBoundInnerLocked(deviceId: from, inner: [
+        "id": frameId, "ok": false,
+        "error": "invalid_params: 请求时间戳偏差超过 90 秒，请检查手机与电脑系统时间",
+      ])
+      return
+    }
+    session.recvSeq = opened.seq
+    session.decryptFailures = 0
+    boundSessions[from] = session
+    let generation = session.generation
+    let params = (req["params"] as? [String: Any]) ?? [:]
+    state.lastClientAtMs = nowMs()
+    publishStateLocked()
+    let handler = rpcHandler
+    Task { @MainActor in
+      let res = await handler(method, params, .boundDevice(id: from))
+      var inner: [String: Any] = ["id": frameId, "ok": res.ok]
+      if let d = res.data { inner["data"] = d }
+      if let e = res.error { inner["error"] = e }
+      self.queue.async {
+        // Session replaced (re-handshake) meanwhile: the phone will
+        // re-ask / reconcile via dispatchStatus instead of this reply.
+        guard self.boundSessions[from]?.generation == generation else { return }
+        self.sendBoundInnerLocked(deviceId: from, inner: inner)
+      }
+    }
   }
 
   // MARK: - LAN HTTP Server (NWListener)
@@ -527,7 +1185,7 @@ final class RelayService: @unchecked Sendable {
 
       let handler = self.rpcHandler
       Task { @MainActor in
-        let res = await handler(rpcMethod, rpcParams)
+        let res = await handler(rpcMethod, rpcParams, .lan)
         var payload: [String: Any] = ["ok": res.ok]
         if let d = res.data { payload["data"] = d }
         if let e = res.error { payload["error"] = e }
@@ -658,7 +1316,7 @@ final class RelayService: @unchecked Sendable {
         "id": "format",
         "label": "中继地址格式",
         "ok": false,
-        "detail": "地址格式不正确，请填写如 wss://muse-switcher-relay.xxx.workers.dev",
+        "detail": "地址格式不正确，请填写如 wss://musemux-relay.xxx.workers.dev",
       ])
       return [
         "ok": false,
@@ -699,6 +1357,7 @@ final class RelayService: @unchecked Sendable {
       let service = (json["service"] as? String) ?? ""
       let workerVersion = (json["version"] as? Int) ?? 1
       let authHeaderCap = (json["authHeader"] as? Bool) ?? false
+      let deviceBindingCap = (json["deviceBinding"] as? Bool) ?? false
       if statusCode == 200 && service == "muse-switcher-relay" {
         supportsHeaderAuth = authHeaderCap || workerVersion >= 2
         steps.append([
@@ -707,7 +1366,7 @@ final class RelayService: @unchecked Sendable {
           "ok": true,
           "ms": ms,
           "detail": supportsHeaderAuth
-            ? "已检测到 MuseMux 中继服务 v\(workerVersion)（\(ms)ms，支持 Header 鉴权）"
+            ? "已检测到 MuseMux 中继服务 v\(workerVersion)（\(ms)ms，支持 Header 鉴权\(deviceBindingCap ? "与 Android 设备绑定" : "")）"
             : "已检测到旧版 v1 中继 Worker（\(ms)ms，建议执行 npx wrangler deploy 升级至 v2）",
         ])
       } else if statusCode == 404 {
@@ -837,18 +1496,23 @@ final class RelayService: @unchecked Sendable {
     } catch {
       let wsMs = Int(Date().timeIntervalSince(wsStart) * 1000)
       let errMsg = error.localizedDescription
+      let wsStatus = (wsTask.response as? HTTPURLResponse)?.statusCode ?? 0
       steps.append([
         "id": "ws",
         "label": "实时加密通道握手 (WebSocket)",
         "ok": false,
         "ms": wsMs,
-        "detail": "WebSocket 握手失败：\(errMsg)",
+        "detail": wsStatus > 0
+          ? "WebSocket 握手失败：HTTP \(wsStatus)（\(errMsg)）"
+          : "WebSocket 握手失败：\(errMsg)",
       ])
       return [
         "ok": false,
         "normalizedUrl": norm.wsBase,
         "summary": "HTTP 可达但 WebSocket 通道握手失败",
-        "hint": "常见原因：1) 本地代理未开启 WebSocket 转发；2) Worker 部署时未包含 Durable Objects（请确认使用仓库自带的 relay-worker/wrangler.toml 重新执行 npx wrangler deploy）。",
+        "hint": wsStatus == 403
+          ? "HTTP 403：workers.dev 域名的 WebSocket 升级可能被 Cloudflare 账号策略拦截（健康检查正常、WS 被挡）。请给 Worker 绑定自有域名（如 relay.example.com）后填入该地址。"
+          : "常见原因：1) 本地代理未开启 WebSocket 转发；2) Worker 部署时未包含 Durable Objects（请确认使用仓库自带的 relay-worker/wrangler.toml 重新执行 npx wrangler deploy）。",
         "steps": steps,
       ]
     }
@@ -937,6 +1601,7 @@ final class RelayService: @unchecked Sendable {
       return config.token
     }()
 
+    clearBoundTransientLocked(clearPairSession: false)
     wsPingTimer?.cancel()
     wsPingTimer = nil
     wsReconnectTimer?.cancel()
@@ -1002,11 +1667,29 @@ final class RelayService: @unchecked Sendable {
     }
   }
 
-  private func handleWsDisconnectLocked(gen: Int, reason: String) {
+  private func handleWsDisconnectLocked(gen: Int, reason: String, httpStatus: Int? = nil) {
     guard wsActiveGen == gen, wsDisconnectHandledGen != gen else { return }
     wsDisconnectHandledGen = gen
     state.remoteConnected = false
     state.connectedPeers = 0
+    clearBoundTransientLocked(clearPairSession: false)
+    if httpStatus == 403 {
+      // Cloudflare account policy can block WebSocket upgrades on
+      // workers.dev while /health stays fine. Retrying forever will not
+      // help: stop, tell the user to bind a custom domain instead.
+      let isWorkersDev = config.relayUrl.lowercased().contains("workers.dev")
+      state.error = isWorkersDev
+        ? "中继 WebSocket 升级被拒绝（HTTP 403）：workers.dev 域名可能被 Cloudflare 账号策略拦截，请给 Worker 绑定自定义域名后填入该地址再开启"
+        : "中继 WebSocket 升级被拒绝（HTTP 403），请检查中继地址与 Worker 部署后重新开启"
+      publishStateLocked()
+      wsPingTimer?.cancel()
+      wsPingTimer = nil
+      wsTask?.cancel()
+      wsTask = nil
+      wsSession?.invalidateAndCancel()
+      wsSession = nil
+      return
+    }
     if !isSystemSleeping {
       state.error = "公网中继断开（\(reason)），正在自动重连…"
     }
@@ -1037,16 +1720,18 @@ final class RelayService: @unchecked Sendable {
           case .data(let d): rawText = String(data: d, encoding: .utf8) ?? ""
           @unknown default: rawText = ""
           }
-          self.handleRemoteWsTextLocked(rawText, task: task)
+          self.handleRemoteWsTextLocked(rawText, task: task, gen: gen)
           self.receiveWsLoop(task: task, gen: gen)
         case .failure(let err):
-          self.handleWsDisconnectLocked(gen: gen, reason: err.localizedDescription)
+          let status = (task.response as? HTTPURLResponse)?.statusCode
+          self.handleWsDisconnectLocked(gen: gen, reason: err.localizedDescription, httpStatus: status)
         }
       }
     }
   }
 
   private func scheduleWsReconnectLocked(gen: Int) {
+    clearBoundTransientLocked(clearPairSession: false)
     wsPingTimer?.cancel()
     wsPingTimer = nil
     wsTask?.cancel()
@@ -1066,7 +1751,7 @@ final class RelayService: @unchecked Sendable {
     wsReconnectTimer = timer
   }
 
-  private func handleRemoteWsTextLocked(_ text: String, task: URLSessionWebSocketTask) {
+  private func handleRemoteWsTextLocked(_ text: String, task: URLSessionWebSocketTask, gen: Int) {
     guard
       let data = text.data(using: .utf8),
       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1078,7 +1763,23 @@ final class RelayService: @unchecked Sendable {
       if let clients = obj["clients"] as? Int {
         state.connectedPeers = clients
       }
+      syncRelayAllowsLocked(gen: gen)
       publishStateLocked()
+      return
+    }
+
+    if msgType == "pair" {
+      handlePairFrameLocked(obj)
+      return
+    }
+    if msgType == "e2ee2" {
+      handleE2ee2FrameLocked(obj)
+      return
+    }
+    if msgType == "relay-ack" || msgType == "error" {
+      // relay-ack: control applied. error: peer_offline/host_offline/
+      // rate_limited notices for frames we sent — nothing to reconcile
+      // host-side; phones reconcile via dispatchStatus after reconnect.
       return
     }
 
@@ -1155,7 +1856,7 @@ final class RelayService: @unchecked Sendable {
     let handler = self.rpcHandler
     let roomIdForResp = self.config.roomId
     Task { @MainActor in
-      let res = await handler(method, params)
+      let res = await handler(method, params, .legacyRelay)
       var respObj: [String: Any] = ["id": reqId, "ok": res.ok, "dir": "h2c", "roomId": roomIdForResp]
       if let d = res.data { respObj["data"] = d }
       if let e = res.error { respObj["error"] = e }

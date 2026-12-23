@@ -13,5 +13,5 @@ test("translateZhToEn translates core Settings, Sidebar, and dynamic quota strin
   assert.equal(translateZhToEn("已释放 2 个后台容器内存"), "Freed 2 background WebView(s)");
   // Never corrupt user names or already-English text
   assert.equal(translateZhToEn("Jenny"), "Jenny");
-  assert.equal(translateZhToEn("Muse Switcher"), "Muse Switcher");
+  assert.equal(translateZhToEn("MuseMux"), "MuseMux");
 });

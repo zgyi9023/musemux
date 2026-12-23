@@ -1,7 +1,7 @@
 # switcher-protocol-sidecar
 
-Group-dispatch protocol channel for Muse Switcher. Bundled into
-`Muse Switcher.app/Contents/MacOS/switcher-protocol-sidecar` by
+Group-dispatch protocol channel for MuseMux. Bundled into
+`MuseMux.app/Contents/MacOS/switcher-protocol-sidecar` by
 `scripts/build-app.sh` (arm64; see below) and driven by
 `macos/Sources/ProtocolChannel.swift`.
 
@@ -13,7 +13,7 @@ ldjx7/multi-agent-account-manager （叠号） v0.9.10
 `src/storage.rs` holds field-for-field copies of four upstream data
 structures; `providers/extensions/platform/proxy_bridge` are minimal
 stubs. Integration modifications are marked in place. See the repo
-root `NOTICE` and `LICENSE-APACHE-2.0`. The rest of Muse Switcher is
+root `NOTICE` and `LICENSE-APACHE-2.0`. The rest of MuseMux is
 MIT (repo root `LICENSE`).
 
 ## Interface

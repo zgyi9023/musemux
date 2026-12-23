@@ -629,12 +629,27 @@ extension AppController {
   func decideGroupApproval(groupId: String, msgId: String, decision: String) async throws -> ManagerSnapshot {
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
           let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == msgId }),
+          store.groupChats[gIdx].messages[mIdx].status == "waiting_approval",
           let approval = store.groupChats[gIdx].messages[mIdx].protocolApproval,
           let sender = store.groupChats[gIdx].messages[mIdx].sender, sender.kind == "muse" else {
       throw AppError("未找到待确认的协议审批")
     }
     guard approval.options.contains(where: { $0.decision == decision }) else {
       throw AppError("该决策不在确认卡选项中，已拒绝")
+    }
+    // Self-test only: seeded cards (provider musemux-selftest) resume
+    // locally without a sidecar/account. The flag is set solely by
+    // --remote-selftest, which must run on a throwaway data dir; a
+    // normal launch can never take this branch.
+    if remoteSelfTestAutoConfirm, approval.provider == "musemux-selftest" {
+      let approved = decision != "deny" && decision != "reject"
+      updateMsg(groupId: groupId, msgId: msgId,
+                status: approved ? "done" : "error",
+                content: approved ? "（自测）已批准，任务继续完成。" : "",
+                error: .some(approved ? nil : "（自测）已拒绝，任务取消。"),
+                channel: "protocol", protocolApproval: .some(nil),
+                model: .some("默认模型"), persist: true)
+      return persistAndEmit()
     }
     let group = store.groupChats[gIdx]
     let title = protocolSessionTitle(for: group)

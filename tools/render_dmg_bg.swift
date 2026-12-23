@@ -84,7 +84,7 @@ while gx < widthPt {
   gx += 20
 }
 
-// 3. Top header pill ("Muse Switcher · macOS Native")
+// 3. Top header pill ("MuseMux · macOS Native")
 let pillW: CGFloat = versionLabel.isEmpty ? 210 : 254
 let pillH: CGFloat = 30
 let pillRect = CGRect(x: (widthPt - pillW) / 2, y: 30, width: pillW, height: pillH)
@@ -100,23 +100,28 @@ ctx.setLineWidth(1.0)
 ctx.addPath(pillPath)
 ctx.strokePath()
 
-// Small cursive 'm' emblem inside header pill
-let mBox = CGRect(x: pillRect.minX + 13, y: pillRect.minY + 8, width: 18, height: 14)
-let mPath = CGMutablePath()
-mPath.move(to: CGPoint(x: mBox.minX + 0.5, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 4.5, y: mBox.minY + 2.0), control1: CGPoint(x: mBox.minX + 1.8, y: mBox.minY + 5.0), control2: CGPoint(x: mBox.minX + 3.2, y: mBox.minY + 2.0))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 3.5, y: mBox.minY + 12.0), control1: CGPoint(x: mBox.minX + 5.4, y: mBox.minY + 2.0), control2: CGPoint(x: mBox.minX + 3.2, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 9.6, y: mBox.minY + 3.0), control1: CGPoint(x: mBox.minX + 4.8, y: mBox.minY + 9.0), control2: CGPoint(x: mBox.minX + 7.8, y: mBox.minY + 3.0))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 8.6, y: mBox.minY + 12.0), control1: CGPoint(x: mBox.minX + 10.6, y: mBox.minY + 3.0), control2: CGPoint(x: mBox.minX + 8.3, y: mBox.minY + 9.5))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 14.2, y: mBox.minY + 4.4), control1: CGPoint(x: mBox.minX + 9.8, y: mBox.minY + 9.2), control2: CGPoint(x: mBox.minX + 12.6, y: mBox.minY + 4.4))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 13.6, y: mBox.minY + 11.8), control1: CGPoint(x: mBox.minX + 15.2, y: mBox.minY + 4.4), control2: CGPoint(x: mBox.minX + 13.2, y: mBox.minY + 9.8))
-mPath.addCurve(to: CGPoint(x: mBox.minX + 17.5, y: mBox.minY + 8.2), control1: CGPoint(x: mBox.minX + 14.3, y: mBox.minY + 12.6), control2: CGPoint(x: mBox.minX + 16.2, y: mBox.minY + 10.2))
-ctx.addPath(mPath)
-ctx.setStrokeColor(CGColor(colorSpace: cs, components: [0.0, 0.345, 0.84, 1.0])!)
-ctx.setLineWidth(2.1)
-ctx.setLineCap(.round)
-ctx.setLineJoin(.round)
-ctx.strokePath()
+// Small MuseMux glyph inside header pill (six squares around the toggle hub)
+do {
+  let box = CGRect(x: pillRect.minX + 12, y: pillRect.minY + 6, width: 18, height: 18)
+  let centers: [(CGFloat, CGFloat, [CGFloat])] = [
+    (0.50, 0.18, [0.004, 0.278, 0.569, 1]), (0.22, 0.345, [0.486, 0.796, 0.988, 1]),
+    (0.78, 0.345, [0.012, 0.361, 0.847, 1]), (0.22, 0.655, [0.357, 0.733, 0.988, 1]),
+    (0.78, 0.655, [0.008, 0.478, 0.929, 1]), (0.50, 0.82, [0.102, 0.565, 0.953, 1]),
+  ]
+  let sq = box.width * 0.205
+  for (fx, fy, rgba) in centers {
+    let rect = CGRect(x: box.minX + fx * box.width - sq / 2, y: box.minY + fy * box.height - sq / 2, width: sq, height: sq)
+    ctx.setFillColor(CGColor(colorSpace: cs, components: rgba)!)
+    ctx.addPath(CGPath(roundedRect: rect, cornerWidth: sq * 0.28, cornerHeight: sq * 0.28, transform: nil))
+    ctx.fillPath()
+  }
+  let cr = box.width * 0.132
+  ctx.setFillColor(CGColor(colorSpace: cs, components: [0.047, 0.098, 0.208, 1])!)
+  ctx.fillEllipse(in: CGRect(x: box.midX - cr, y: box.midY - cr, width: cr * 2, height: cr * 2))
+  let dr = box.width * 0.045
+  ctx.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 1, 1])!)
+  ctx.fillEllipse(in: CGRect(x: box.minX + 0.548 * box.width - dr, y: box.midY - dr, width: dr * 2, height: dr * 2))
+}
 
 // Helper for drawing upright text inside our top-left flipped CGContext
 func drawCenteredText(_ text: String, at center: CGPoint, font: NSFont, color: NSColor) {
@@ -130,7 +135,7 @@ func drawCenteredText(_ text: String, at center: CGPoint, font: NSFont, color: N
   ctx.restoreGState()
 }
 
-let titleText = versionLabel.isEmpty ? "Muse Switcher · macOS" : "Muse Switcher  v\(versionLabel)"
+let titleText = versionLabel.isEmpty ? "MuseMux · macOS" : "MuseMux  v\(versionLabel)"
 drawCenteredText(
   titleText,
   at: CGPoint(x: pillRect.midX + 12, y: pillRect.midY),
@@ -212,13 +217,13 @@ drawCenteredText(
 
 // 6. Crisp footer instruction
 drawCenteredText(
-  "将左侧 Muse Switcher 拖入右侧「应用程序」即可完成安装",
+  "将左侧 MuseMux 拖入右侧「应用程序」即可完成安装",
   at: CGPoint(x: widthPt / 2, y: 344),
   font: NSFont.systemFont(ofSize: 13.5, weight: .medium),
   color: NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.34, alpha: 0.95)
 )
 drawCenteredText(
-  "Drag Muse Switcher into Applications to install",
+  "Drag MuseMux into Applications to install",
   at: CGPoint(x: widthPt / 2, y: 366),
   font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
   color: NSColor(calibratedRed: 0.42, green: 0.46, blue: 0.54, alpha: 0.85)

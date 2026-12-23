@@ -1,7 +1,7 @@
 {
-  "name": "Muse Switcher",
-  "short_name": "Muse Switcher",
-  "description": "随时在手机上连接电脑端 Muse Switcher 的多个 Meta Muse 账号与群聊",
+  "name": "MuseMux",
+  "short_name": "MuseMux",
+  "description": "随时在手机上连接电脑端 MuseMux 的多个 Meta Muse 账号与群聊",
   "display": "standalone",
   "background_color": "#f6f7f9",
   "theme_color": "#0058d6",

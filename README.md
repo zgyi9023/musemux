@@ -25,17 +25,11 @@ macOS 14+ Native (~4 MB · Swift 6 + WebKit) · Windows 10/11 Native (~4.5 MB ·
 <p>
   <strong>English</strong> ·
   <a href="./README.zh-CN.md">简体中文</a> ·
-  <a href="https://github.com/zgyi9023/musemux">Website</a> ·
-  <a href="https://github.com/zgyi9023/musemux">Docs</a> ·
+  <a href="./docs/remote-relay.md">Remote Relay Docs</a> ·
   <a href="https://github.com/zgyi9023/musemux/releases/latest">Download</a> ·
-  <a href="https://github.com/zgyi9023/musemux">Sponsor &amp; Media Kit</a>
+  <a href="https://github.com/zgyi9023/musemux/issues">Issues</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/showcase-en-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/showcase-en.png" />
-  <img src="./assets/showcase-en.png" alt="MuseMux — macOS & Windows multi-account desktop client paired with iPhone Muse Relay" width="100%" />
-</picture>
 
 </div>
 
@@ -54,7 +48,7 @@ macOS 14+ Native (~4 MB · Swift 6 + WebKit) · Windows 10/11 Native (~4.5 MB ·
 - **Search/export/archive** and a **localhost dispatch API** (127.0.0.1, token auth) for automation.
 - Risky features (local proxy, Relay, Shared Vault, plugins, cookie import/export) are retained but **off by default**.
 
-> Verification status: protocol dispatch, attachment/artifact return and the memory-backup loop are verified with real accounts; real confirmation cards, real NAS WebDAV sync and full Android on-device flow are still being verified on real devices.
+> Verification status: protocol dispatch, attachment/artifact return and the memory-backup loop are verified with real accounts. v1.12.0 remote-host UI + relay pairing were verified on a real phone; v1.12.1 fixes （协作模式/@all/LAN scan) are unit- and emulator-verified, real-device retest pending. Real NAS WebDAV sync is still being verified.
 
 ## Feature Overview
 
@@ -64,7 +58,7 @@ macOS 14+ Native (~4 MB · Swift 6 + WebKit) · Windows 10/11 Native (~4.5 MB ·
 | **Per-Account Auth Proxies** | Dedicated HTTP / SOCKS5 proxies & custom timezones; built-in Windows loopback auth relay (`user:pass` + optional `?front=host:port` chain) with masked UI display |
 | **Muse Code Hot-Switch Proxy** | Safe `~/.config/muse/settings.json` manager with 7 built-in presets + local loopback proxy (no plaintext API keys on disk, zero terminal restarts) |
 | **Usage & Token Analytics** | Per-account Muse quota deltas / turns / estimated tokens + exact external BYOK token tracking, 14-day trend chart & CSV / JSON export |
-| **Mobile Companion (`Muse Relay`)** | Full-screen PWA synced via QR code: live desktop chat history, one-thumb switcher, direct LAN/Tailscale or 4G/5G `AES-256-GCM` E2EE relay |
+| **Mobile Remote (`Muse Relay`, v1.12)** | Android app mirrors the original Switcher shell with live Mac data (accounts/quota/chats/groups) over a self-hosted Cloudflare Workers E2EE relay or LAN/Tailscale direct; bound-device pairing, phone approvals + notifications, keep-alive guide |
 | **Shared Vault & Auto-Relay (`v1.9.1`)** | Daily per-account workspace backup (`tasks` / `agents` / `skills` / `soul.md`) to Google Drive / iCloud / OneDrive or WebDAV, cross-account read rules, and emergency quota handoff relay chain |
 | **Native Android App (`v1.9.1`)** | Kotlin + Jetpack Compose multi-profile WebView container switcher with `.musebackup` & WebDAV cross-device sync and auto-approval |
 | **Multi-Account Group Chat (`v1.9.0`)** | Commander dispatch + 4 scenario templates, image upload & Mermaid SVG diagrams, 1-click 2x shareable long-image PNG, multi-round auto-discussion, stop & quote-reply |
@@ -98,6 +92,7 @@ Pair your iPhone or Android in 3 seconds via offline QR code and add it to your 
 | **4G/5G E2EE Relay** | Commuting & remote mobile access | 1-min free self-hosted [`relay-worker/`](./relay-worker/README.md) · 256-bit `AES-256-GCM` E2EE, zero server storage |
 
 - Syncs real desktop `muse.ai` chat history and images, includes a one-thumb bottom-sheet account switcher, remote group chat & tool approvals, plus a 3-step live relay health check and deployment error troubleshooter.
+- Android native app can instead bind as a dispatch-only device (one-time pairing code + SAS check + Mac confirmation, per-device revocable, P-256 ECDH session keys): remote dispatch/status/nudge only, confirmation cards are view-only on the phone. Spec: [`docs/remote-relay.md`](./docs/remote-relay.md). The legacy PWA QR is equivalent to a password — do not share screenshots of it.
 
 ### 5. Multi-Account Group Chat Studio (`v1.9.0`), `SKILL.md` & Encrypted Sync
 - **Commander Mode & 4 Scenario Templates**: Combine isolated Muse accounts, OpenAI-compatible APIs (1-click sync from Muse Code providers), and local CLIs (Claude Code / Codex CLI) in **Commander Dispatch** (Plan → Parallel Execute → Final Synthesis), Parallel, Review Pipeline, or A2A Relay modes, with 4 ready-to-use templates (Code Review, Product Brainstorm, Research Debate, Copywriting Studio) and exact check-order Commander selection.
@@ -112,12 +107,11 @@ Pair your iPhone or Android in 3 seconds via offline QR code and add it to your 
 
 Download installers from **[GitHub Releases](https://github.com/zgyi9023/musemux/releases/latest)**:
 
-- **macOS 14+ (Apple Silicon)**: `Muse-Switcher-*-macOS-arm64.dmg`
-  > If macOS Gatekeeper flags the unsigned open-source app on first launch, run `xattr -cr "/Applications/MuseMux.app"` in Terminal.
-- **Windows 10 / 11 (x64)**: `Muse-Switcher-*-Windows-x64-setup.exe`
-  > If Windows SmartScreen appears on first run, click **"More info" → "Run anyway"**.
-- **Android 8.0+ (APK)**: `Muse-Switcher-*-Android.apk`
-  > Native multi-account client using Android WebView Multi-Profile isolation (Chromium 119+ recommended) with `.musebackup` & WebDAV sync.
+- **macOS 14+ (Apple Silicon)**: `MuseMux-1.12.1-macos-arm64.zip` (+ `.sha256` checksum file; verify before unzipping)
+  > Ad-hoc signed, not notarized: first launch via right-click → Open, or allow in System Settings. If Gatekeeper still flags it, run `xattr -cr "/Applications/MuseMux.app"` in Terminal.
+- **Android 8.0+ (APK)**: `MuseMux-1.12.1.apk`
+  > Same signing key / applicationId as previous releases — install over the old version to keep pairing and data. Remote mode needs your Mac paired (self-hosted relay or LAN direct, see above); local login mode works standalone.
+- **Windows**: no prebuilt installer in this release — build from source below.
 
 <details>
 <summary>Build from source & run tests</summary>
@@ -141,11 +135,9 @@ npm test
 
 ---
 
-## Community & Sponsorship
+## Community
 
-- **Documentation**: [GitHub 仓库](https://github.com/zgyi9023/musemux)
-- **Telegram Group**: [Join MuseMux Official Group](https://t.me/+-8ryRmNiBM9hODNh) (`@MuseSwitcherBot` release alerts)
-- **Sponsor, Ecosystem & Media Kit**: [Live Metrics & Partnership Options](https://github.com/zgyi9023/musemux)
+- **Repository & docs**: [github.com/zgyi9023/musemux](https://github.com/zgyi9023/musemux) · [remote relay spec](./docs/remote-relay.md)
 - **Issues & Feature Requests**: [GitHub Issues](https://github.com/zgyi9023/musemux/issues)
 
 ---

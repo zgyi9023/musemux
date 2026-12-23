@@ -266,6 +266,93 @@ data class PersistedAppState(
     val activeDirectChatId: String? = null,
     /** External API/CLI member config, device-local, never synced. */
     val externalAgents: List<ExternalAgentRecord> = emptyList(),
+    // Remote control (bound-device mode, additive; old configs decode
+    // with defaults). Device-local only, never synced: the relay token
+    // is Keystore-wrapped ciphertext, identity private key never leaves
+    // Android Keystore, and the room symmetric key is never held here.
+    val remotePairing: RemotePairingRecord? = null,
+    /** LAN direct pairing (Mac 局域网直连 QR), kept separate so scanning
+     *  a LAN code never overwrites the bound relay pairing. Token is
+     *  Keystore-wrapped like the relay token. Device-local, never synced. */
+    val remoteLanPairing: RemoteLanPairingRecord? = null,
+    /** Last used remote transport: "relay" (default) or "lan". */
+    val remoteTransport: String = "relay",
+    /** Dispatches queued while the Mac is offline; flushed on reconnect
+     *  with their original clientRequestId (idempotent on the Mac). */
+    val remoteQueue: List<RemoteQueuedDispatch> = emptyList(),
+    /** Local dispatch history (newest first, capped) for status/replies. */
+    val remoteDispatches: List<RemoteDispatchRecord> = emptyList(),
+    /** Keep the remote session alive in background via foreground service. */
+    val remoteKeepAlive: Boolean = false,
+    /** Confirmation card ids already surfaced (notification dedupe). */
+    val notifiedConfirmationIds: List<String> = emptyList(),
+    /** Keep-alive guide: user chose 不再提醒 (reopenable from settings). */
+    val keepAliveGuideDismissed: Boolean = false,
+    /** Keep-alive guide snoozed until this time after 跳过. */
+    val keepAliveGuideSnoozedUntilMs: Long = 0L,
+)
+
+/**
+ * Bound-device pairing with one Mac host (docs/remote-relay.md §5).
+ * [wrappedToken] is AES-256-GCM ciphertext (standard base64, ct||tag)
+ * under a non-exportable Android Keystore wrap key; [wrapIv] its IV.
+ * hostIdPub is the pinned host identity public key (SPKI DER, base64url).
+ */
+@Serializable
+data class RemotePairingRecord(
+    val relayUrl: String,
+    val roomId: String,
+    val hostDeviceId: String,
+    val hostIdPub: String,
+    val hostName: String = "",
+    val wrappedToken: String,
+    val wrapIv: String,
+    val pairedAtMs: Long = 0L,
+    val lastConnectedAtMs: Long = 0L,
+)
+
+@Serializable
+data class RemoteLanPairingRecord(
+    /** e.g. http://192.168.1.10:17420 (private/.local host only). */
+    val hostUrl: String,
+    val hostName: String = "",
+    val wrappedToken: String,
+    val wrapIv: String,
+    val pairedAtMs: Long = 0L,
+    val lastConnectedAtMs: Long = 0L,
+)
+
+@Serializable
+data class RemoteQueuedDispatch(
+    val clientRequestId: String,
+    val text: String,
+    val group: String? = null,
+    val member: String? = null,
+    val queuedAtMs: Long = 0L,
+)
+
+@Serializable
+data class RemoteDispatchReplyRecord(
+    val sender: String = "",
+    val status: String = "",
+    val content: String = "",
+    val error: String? = null,
+    val fileNames: List<String> = emptyList(),
+)
+
+@Serializable
+data class RemoteDispatchRecord(
+    val dispatchId: String,
+    val clientRequestId: String = "",
+    val text: String = "",
+    val group: String = "",
+    val member: String = "",
+    /** running | waiting_confirmation | done | error | queued */
+    val status: String = "running",
+    val nudges: Int = 0,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val replies: List<RemoteDispatchReplyRecord> = emptyList(),
 )
 
 data class ReleaseUpdateInfo(

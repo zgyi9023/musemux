@@ -1,12 +1,16 @@
-name = "muse-switcher-relay"
+# MuseMux remote relay — deploy to YOUR OWN Cloudflare account (free plan is enough).
+# No account id or secret belongs in this file; `wrangler login` selects the account.
+name = "musemux-relay"
 main = "src/worker.js"
 compatibility_date = "2025-03-01"
+workers_dev = true
 
 [durable_objects]
 bindings = [
   { name = "RELAY_ROOM", class_name = "RelayRoom" }
 ]
 
+# SQLite-backed Durable Objects are required on the Workers Free plan.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelayRoom"]

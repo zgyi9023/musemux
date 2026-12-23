@@ -583,6 +583,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var liveDownloads: [String: WKDownload] = [:]
   private var relayService: RelayService?
   private var relayState: RelayState = RelayState.idle()
+  private var boundRpcTimestamps: [String: [Int64]] = [:]
+  private var boundDispatchTimestamps: [String: [Int64]] = [:]
+  private var boundDispatchInFlight: [String: Task<(ok: Bool, data: Any?, error: String?), Never>] = [:]
+  private var relayEventTimer: Timer?
+  private var lastBoundEventSignature: String = ""
+  private var lastConfirmationKeys: Set<String> = []
+  private var decidingConfirmationIds: Set<String> = []
+  var remoteSelfTestAutoConfirm: Bool = false
+  private var remoteSelfTestBoundRpcCount: Int = 0
+  // --remote-selftest seedUiDemo only: canned chat for fake accounts so
+  // the phone remote-host UI can be exercised end-to-end over the real
+  // relay without touching real accounts. Never populated in normal use.
+  private var remoteSelfTestDemoChats: [String: [[String: Any]]] = [:]
+  private var remoteSelfTestDemoGenerating: Set<String> = []
+  private var remoteSelfTestDemoTitles: [String: String] = [:]
   private var relayActiveUntilMs: [String: Int64] = [:]
   private var relayCleanupTask: Task<Void, Never>?
   private var childSpaceFrames: [String: [String: [String: Any]]] = [:]
@@ -653,7 +668,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
 
     // Headless protocol self-test (acceptance / user re-test):
-    //   MuseSwitcher --protocol-selftest <config.json>
+    //   MuseMux --protocol-selftest <config.json>
     // Config: {groupName, memberAliases, echoContent, approvalDecision,
     //          rounds:[{content, targetAliases, attachmentPath, waitSeconds}]}
     // Prints one JSON line per round (structural fields; content only
@@ -665,6 +680,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         guard let self else { exit(3) }
         let code = await self.runProtocolSelfTest(configPath: configPath)
+        exit(code)
+      }
+    }
+
+    // Headless bound-device self-test (see runRemoteSelfTest):
+    //   MuseMux --remote-selftest <config.json>
+    if let idx = CommandLine.arguments.firstIndex(of: "--remote-selftest"),
+       idx + 1 < CommandLine.arguments.count {
+      let configPath = CommandLine.arguments[idx + 1]
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        guard let self else { exit(3) }
+        let code = await self.runRemoteSelfTest(configPath: configPath)
         exit(code)
       }
     }
@@ -698,6 +726,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     memoryBackupTimer?.invalidate()
     memoryBackupPassphraseInMemory = nil
     downloadProgressTimer?.invalidate()
+    relayEventTimer?.invalidate()
     relayService?.stop()
     museCodeProxy.stop()
     dispatchApi?.stop()
@@ -970,60 +999,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func makeVectorTrayIcon() -> NSImage {
+    // MuseMux glyph as a monochrome template: six rounded squares around the
+    // toggle hub, with the toggle dot knocked out. Template tinting follows
+    // the menu-bar appearance (light/dark) automatically.
     let size = NSSize(width: 18, height: 18)
-    let img = NSImage(size: size, flipped: false) { rect in
+    let img = NSImage(size: size, flipped: false) { _ in
       guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
       ctx.setAllowsAntialiasing(true)
       ctx.setShouldAntialias(true)
-
-      // Option A: Stacked multi-account card silhouette with the official Muse cursive 'm' cut out of the front card.
-      // 1) Back card peeking out top-right (AppKit bottom-left origin: high x, high y)
-      let backPath = CGMutablePath()
-      backPath.move(to: CGPoint(x: 5.8, y: 15.8))
-      backPath.addLine(to: CGPoint(x: 13.8, y: 15.8))
-      backPath.addArc(
-        tangent1End: CGPoint(x: 16.4, y: 15.8),
-        tangent2End: CGPoint(x: 16.4, y: 13.2),
-        radius: 2.5
-      )
-      backPath.addLine(to: CGPoint(x: 16.4, y: 5.8))
-      ctx.addPath(backPath)
-      ctx.setStrokeColor(NSColor.black.cgColor)
-      ctx.setLineWidth(1.45)
-      ctx.setLineCap(.round)
-      ctx.setLineJoin(.round)
-      ctx.strokePath()
-
-      // 2) Solid rounded front card
-      let cardRect = CGRect(x: 1.5, y: 1.7, width: 12.2, height: 11.8)
-      let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 2.8, cornerHeight: 2.8, transform: nil)
-      ctx.addPath(cardPath)
       ctx.setFillColor(NSColor.black.cgColor)
-      ctx.fillPath()
-
-      // 3) Knock out the official Muse cursive 'm' inside the front card
-      let box = CGRect(x: 2.85, y: 4.15, width: 9.5, height: 6.9)
-      func pt(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
-        CGPoint(x: box.minX + nx * box.width, y: box.maxY - ny * box.height)
+      // (cx, cy) in top-left-origin fractions of the 18pt canvas; AppKit
+      // drawing here is bottom-left origin, so y is flipped.
+      let centers: [(CGFloat, CGFloat)] = [
+        (0.50, 0.18), (0.22, 0.345), (0.78, 0.345),
+        (0.22, 0.655), (0.78, 0.655), (0.50, 0.82),
+      ]
+      let sq: CGFloat = 18 * 0.205
+      for (fx, fy) in centers {
+        let rect = CGRect(x: fx * 18 - sq / 2, y: (1 - fy) * 18 - sq / 2, width: sq, height: sq)
+        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: sq * 0.28, cornerHeight: sq * 0.28, transform: nil))
+        ctx.fillPath()
       }
-
-      let mPath = CGMutablePath()
-      mPath.move(to: pt(0.03, 0.42))
-      mPath.addCurve(to: pt(0.22, 0.12), control1: pt(0.08, 0.25), control2: pt(0.16, 0.12))
-      mPath.addCurve(to: pt(0.16, 0.86), control1: pt(0.26, 0.12), control2: pt(0.17, 0.62))
-      mPath.addCurve(to: pt(0.51, 0.17), control1: pt(0.22, 0.66), control2: pt(0.41, 0.17))
-      mPath.addCurve(to: pt(0.45, 0.86), control1: pt(0.56, 0.17), control2: pt(0.46, 0.64))
-      mPath.addCurve(to: pt(0.79, 0.26), control1: pt(0.51, 0.66), control2: pt(0.70, 0.26))
-      mPath.addCurve(to: pt(0.75, 0.84), control1: pt(0.84, 0.26), control2: pt(0.73, 0.68))
-      mPath.addCurve(to: pt(0.97, 0.56), control1: pt(0.78, 0.90), control2: pt(0.90, 0.72))
-
+      let cr: CGFloat = 18 * 0.132
+      ctx.fillEllipse(in: CGRect(x: 9 - cr, y: 9 - cr, width: cr * 2, height: cr * 2))
+      // Knock out the toggle dot
       ctx.saveGState()
       ctx.setBlendMode(.clear)
-      ctx.addPath(mPath)
-      ctx.setLineWidth(1.38)
-      ctx.setLineCap(.round)
-      ctx.setLineJoin(.round)
-      ctx.strokePath()
+      let dr: CGFloat = 18 * 0.045
+      ctx.fillEllipse(in: CGRect(x: 0.548 * 18 - dr, y: 9 - dr, width: dr * 2, height: dr * 2))
       ctx.restoreGState()
       return true
     }
@@ -1514,7 +1517,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         .sorted { $0.createdAtMs > $1.createdAtMs },
       memoryBackupState: memoryBackupStateInfo(),
       directChats: store.directChats,
-      activeDirectChatId: store.activeDirectChatId
+      activeDirectChatId: store.activeDirectChatId,
+      approvalAudit: Array(store.approvalAudit.suffix(50))
     )
   }
 
@@ -3013,6 +3017,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "updateRelayConfig":
       let p = (args.first as? [String: Any]) ?? [:]
+      if let allow = p["allowRemoteApproval"] as? Bool {
+        store.settings.relay.allowRemoteApproval = allow
+        // Flag-only patch: persist without applyConfig so the bound
+        // session is not dropped by toggling approval permission.
+        if p.count == 1 {
+          notice = allow
+            ? "已允许已绑定手机审批确认卡（决定留痕，绝不自动批准）"
+            : "已关闭手机远程审批，确认卡只能在本机处理"
+          return try toJsonObj(persistAndEmit())
+        }
+      }
       if let en = p["enabled"] as? Bool { store.settings.relay.enabled = en }
       if let port = p["port"] as? Int, port >= 1024 && port <= 65535 { store.settings.relay.port = port }
       if let rUrl = p["relayUrl"] as? String {
@@ -3029,6 +3044,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let trimmed = mBase.trimmingCharacters(in: .whitespacesAndNewlines)
         store.settings.relay.mobileBaseUrl = trimmed
       }
+      // Manually enabling with no relay URL configured uses the default
+      // custom-domain relay; an explicit empty relayUrl in the patch
+      // (user cleared the field) is respected.
+      if store.settings.relay.enabled,
+         store.settings.relay.relayUrl.isEmpty,
+         p["relayUrl"] == nil {
+        store.settings.relay.relayUrl = defaultRelayUrl
+      }
       relayService?.applyConfig(store.settings.relay)
       notice = store.settings.relay.enabled ? "已开启手机互联（Muse Relay）" : "已关闭手机互联"
       return try toJsonObj(persistAndEmit())
@@ -3039,10 +3062,60 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "resetRelaySecrets":
       store.settings.relay.token = generateRandomHex(16)
-      store.settings.relay.roomId = generateRandomHex(12)
+      store.settings.relay.roomId = generateRandomHex(16)
       store.settings.relay.e2eeKey = generateRelayE2EEKey()
+      // Bound devices are tied to the old room + host identity: drop the
+      // registry and identity so every phone must re-pair from scratch.
+      store.settings.relay.devices = []
+      store.settings.relay.pendingRelayRevokes = []
+      store.settings.relay.dispatchDedupe = []
+      relayService?.resetBoundIdentity()
       relayService?.applyConfig(store.settings.relay)
-      notice = "已重置配对密钥，旧设备需重新扫码配对"
+      notice = "已重置配对密钥，旧二维码与已绑定设备均已作废，需重新配对"
+      return try toJsonObj(persistAndEmit())
+
+    case "startRelayPairing":
+      if let err = relayService?.startAndroidPairing() {
+        throw AppError(err)
+      }
+      if let svc = relayService { relayState = svc.currentState() }
+      return try toJsonObj(makeSnapshot())
+
+    case "cancelRelayPairing":
+      relayService?.cancelAndroidPairing()
+      if let svc = relayService { relayState = svc.currentState() }
+      return try toJsonObj(makeSnapshot())
+
+    case "confirmRelayPairing":
+      if let err = relayService?.confirmPendingPairing() {
+        throw AppError(err)
+      }
+      if let svc = relayService { relayState = svc.currentState() }
+      return try toJsonObj(makeSnapshot())
+
+    case "rejectRelayPairing":
+      if let err = relayService?.rejectPendingPairing() {
+        throw AppError(err)
+      }
+      if let svc = relayService { relayState = svc.currentState() }
+      return try toJsonObj(makeSnapshot())
+
+    case "revokeRelayDevice":
+      let deviceId = ((args.first as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !deviceId.isEmpty else { throw AppError("缺少设备 ID") }
+      let deviceName = store.settings.relay.devices
+        .first(where: { $0.deviceId == deviceId })?.deviceName ?? "设备"
+      store.settings.relay.devices.removeAll { $0.deviceId == deviceId }
+      let sent = relayService?.revokeBoundDevice(deviceId) ?? false
+      if !sent, !store.settings.relay.pendingRelayRevokes.contains(deviceId) {
+        // Relay offline: queue the revoke for the next host connection.
+        // Local registry is already gone, so the device cannot handshake
+        // here even while its relay allow record still exists.
+        store.settings.relay.pendingRelayRevokes.append(deviceId)
+      }
+      if let svc = relayService { relayState = svc.currentState() }
+      notice = "已撤销设备「\(deviceName)」的远程派活权限"
       return try toJsonObj(persistAndEmit())
 
     case "saveRelayVaultConfig":
@@ -3998,7 +4071,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let payload = await buildBackupPayload()
       let env = try encryptBackupPayload(payload, passphrase: pass)
       let panel = NSSavePanel()
-      panel.nameFieldStringValue = "muse-switcher-backup.musebackup"
+      panel.nameFieldStringValue = "musemux-backup.musebackup"
       if panel.runModal() == .OK, let url = panel.url {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted]
         try enc.encode(env).write(to: url, options: .atomic)
@@ -4110,7 +4183,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         artifactsDir: userDataDir.appendingPathComponent("artifacts", isDirectory: true)
       )
       let panel = NSSavePanel()
-      panel.nameFieldStringValue = "muse-switcher-sync.musesync"
+      panel.nameFieldStringValue = "musemux-sync.musesync"
       if panel.runModal() == .OK, let url = panel.url {
         try data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -6015,18 +6088,29 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     let dir = resolveMobileDistDir()
     let svc = RelayService(
       mobileDistDir: dir,
-      rpcHandler: { [weak self] method, params in
-        guard let self else { return (false, nil, "桌面端正在关闭") }
-        return await self.handleRelayRpc(method: method, params: params)
+      rpcHandler: { [weak self] method, params, caller in
+        guard let self else { return (false, nil, "internal: 桌面端正在关闭") }
+        return await self.handleRelayRpc(method: method, params: params, caller: caller)
       },
       onStateChange: { [weak self] newState in
         guard let self else { return }
         self.relayState = newState
         self.emitSnapshot()
+        if self.remoteSelfTestAutoConfirm, newState.pendingPairing != nil {
+          _ = self.relayService?.confirmPendingPairing()
+          if let svc = self.relayService { self.relayState = svc.currentState() }
+        }
+      },
+      onBoundDeviceEvent: { [weak self] event in
+        self?.applyBoundDeviceEvent(event)
       }
     )
     self.relayService = svc
     svc.applyConfig(store.settings.relay)
+    relayEventTimer?.invalidate()
+    relayEventTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      Task { @MainActor in self?.tickBoundRelayEvents() }
+    }
 
     let wsNc = NSWorkspace.shared.notificationCenter
     wsNc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak svc] _ in
@@ -6497,7 +6581,955 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     return lastObj
   }
 
-  private func handleRelayRpc(method: String, params: [String: Any]) async -> (ok: Bool, data: Any?, error: String?) {
+  // MARK: - Bound-device dispatch RPC (docs/remote-relay.md §7)
+
+  /// Methods a bound Android device may call. 1.12.0 adds the
+  /// remote-host UI set (snapshot/chat/group read+send) so the phone
+  /// renders the original Switcher shell with live Mac data — the
+  /// device is SAS-paired and Mac-confirmed, and every frame is E2E
+  /// encrypted. Still excluded for bound callers: spaces, arbitrary
+  /// navigation/interaction, mobile mirror, switch-best, and legacy
+  /// approvePending — confirmation decisions go through the dedicated
+  /// signed relay.decideConfirmation path below, never approvePending.
+  static let boundRelayMethods: Set<String> = [
+    "relay.hostInfo", "relay.dispatchMembers", "relay.dispatchGroups",
+    "relay.dispatchCreateGroup", "relay.dispatch", "relay.dispatchStatus",
+    "relay.dispatchReplies", "relay.dispatchNudge", "relay.confirmations",
+    "relay.decideConfirmation",
+    // Remote-host UI (original shell, relay data):
+    "relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
+    "relay.sendChat", "relay.newChat", "relay.listThreads",
+    "relay.selectThread", "relay.getGroup", "relay.sendGroup",
+    "relay.setGroupWorkflow", "relay.refreshQuota",
+  ]
+
+  /// Bound methods that only read Mac state; they get a higher rate
+  /// budget because the phone polls chat/group while replies stream.
+  static let boundReadOnlyMethods: Set<String> = [
+    "relay.hostInfo", "relay.dispatchMembers", "relay.dispatchGroups",
+    "relay.dispatchStatus", "relay.dispatchReplies", "relay.confirmations",
+    "relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
+    "relay.listThreads", "relay.getGroup",
+  ]
+
+  private func boundRateLimitOk(deviceId: String, method: String) -> Bool {
+    let now = nowMs()
+    // 1.12.0: the remote-host UI polls getChat/getGroup every few
+    // seconds while a reply streams, so read-only methods get a
+    // larger budget; writes stay tight and message-sending methods
+    // (dispatch/sendChat/sendGroup) are capped separately.
+    let isRead = Self.boundReadOnlyMethods.contains(method)
+    let limit = isRead ? 240 : 60
+    var stamps = (boundRpcTimestamps[deviceId] ?? []).filter { now - $0 < 60_000 }
+    guard stamps.count < limit else {
+      boundRpcTimestamps[deviceId] = stamps
+      return false
+    }
+    if method == "relay.dispatch" || method == "relay.sendChat"
+      || method == "relay.sendGroup" {
+      var dispatchStamps = (boundDispatchTimestamps[deviceId] ?? [])
+        .filter { now - $0 < 60_000 }
+      guard dispatchStamps.count < 20 else {
+        boundDispatchTimestamps[deviceId] = dispatchStamps
+        return false
+      }
+      dispatchStamps.append(now)
+      boundDispatchTimestamps[deviceId] = dispatchStamps
+    }
+    stamps.append(now)
+    boundRpcTimestamps[deviceId] = stamps
+    return true
+  }
+
+  /// Cap a relay chat payload for the 512 KiB relay frame: truncate
+  /// very long message bodies, keep only the newest 80 messages, and
+  /// drop oversized inline data: images (http(s) image URLs pass).
+  private func sanitizeRelayMessages(_ raw: [[String: Any]]) -> [[String: Any]] {
+    raw.suffix(80).map { m in
+      var item: [String: Any] = [
+        "role": (m["role"] as? String) ?? "assistant",
+        "content": String(((m["content"] as? String) ?? "").prefix(12_000)),
+      ]
+      if let images = m["images"] as? [String] {
+        let kept = images.filter {
+          $0.hasPrefix("http://") || $0.hasPrefix("https://")
+            || ($0.hasPrefix("data:image/") && $0.count <= 180_000)
+        }.prefix(4)
+        if !kept.isEmpty { item["images"] = Array(kept) }
+      }
+      return item
+    }
+  }
+
+  /// Recursively strip Mac-local paths from a dispatch payload before it
+  /// leaves this machine (files[].localPath and any nested copy).
+  private func stripLocalPaths(_ value: Any) -> Any {
+    if var dict = value as? [String: Any] {
+      dict.removeValue(forKey: "localPath")
+      for (k, v) in dict { dict[k] = stripLocalPaths(v) }
+      return dict
+    }
+    if let arr = value as? [Any] { return arr.map { stripLocalPaths($0) } }
+    return value
+  }
+
+  /// Remote-approval window: a card may be decided from a bound phone
+  /// only within 60 minutes of arriving. After that the phone is told
+  /// it expired and the card stays on the Mac — timeout never defaults
+  /// to approve (or deny); it only closes the remote path.
+  static let remoteApprovalWindowMs: Int64 = 60 * 60 * 1000
+
+  private func confirmationCardId(
+    kind: String, containerId: String, messageId: String, approvalId: String
+  ) -> String {
+    "\(kind):\(containerId):\(messageId):\(approvalId)"
+  }
+
+  private func confirmationItem(
+    kind: String, containerId: String, messageId: String,
+    approval: GroupApprovalRecord, member: String, group: String,
+    sinceMs: Int64, dispatchId: String?
+  ) -> [String: Any] {
+    let expiresAtMs = sinceMs + Self.remoteApprovalWindowMs
+    var item: [String: Any] = [
+      "cardId": confirmationCardId(
+        kind: kind, containerId: containerId, messageId: messageId,
+        approvalId: approval.approvalId),
+      "kind": kind,
+      "member": member,
+      "group": group,
+      "status": "waiting_confirmation",
+      "sinceMs": sinceMs,
+      "expiresAtMs": expiresAtMs,
+      "expired": nowMs() > expiresAtMs,
+      "summary": String(approval.summary.prefix(2000)),
+      "options": approval.options.prefix(8).map { opt in
+        [
+          "label": String(opt.label.prefix(120)),
+          "decision": opt.decision,
+          "destructive": opt.destructive ?? false,
+        ] as [String: Any]
+      },
+      "messageId": messageId,
+    ]
+    if let dispatchId { item["dispatchId"] = dispatchId }
+    if let hint = approval.displayHint, !hint.isEmpty {
+      item["displayHint"] = String(hint.prefix(500))
+    }
+    if let inputMode = approval.inputMode, !inputMode.isEmpty {
+      item["inputMode"] = inputMode
+    }
+    return item
+  }
+
+  /// Structured pending-confirmation list for bound devices: which
+  /// account, which group/chat/job, what operation (summary) and the
+  /// card's own options — so the phone shows what it would approve.
+  /// Covers group dispatch, direct chats and memory-backup jobs.
+  private func relayConfirmationsPayload() -> [String: Any] {
+    var items: [[String: Any]] = []
+    var dispatchByMessageId: [String: String] = [:]
+    for (dispatchId, rec) in dispatchRecords {
+      guard let group = store.groupChats.first(where: { $0.id == rec.groupId })
+      else { continue }
+      for m in group.messages
+      where m.role == "assistant" && m.status == "waiting_approval"
+        && m.createdAtMs >= rec.createdAtMs - 5000
+        && (rec.targets.isEmpty || (m.sender.map { rec.targets.contains($0) } ?? false)) {
+        dispatchByMessageId[m.id] = dispatchId
+      }
+    }
+    for group in store.groupChats {
+      for m in group.messages
+      where m.role == "assistant" && m.status == "waiting_approval" {
+        guard let approval = m.protocolApproval else { continue }
+        items.append(confirmationItem(
+          kind: "group", containerId: group.id, messageId: m.id,
+          approval: approval, member: m.senderName, group: group.name,
+          sinceMs: approval.receivedAtMs ?? m.createdAtMs,
+          dispatchId: dispatchByMessageId[m.id]))
+      }
+    }
+    for chat in store.directChats {
+      for m in chat.messages
+      where m.role == "assistant" && m.status == "waiting_approval" {
+        guard let approval = m.protocolApproval else { continue }
+        items.append(confirmationItem(
+          kind: "direct", containerId: chat.id, messageId: m.id,
+          approval: approval, member: m.senderName, group: chat.title,
+          sinceMs: approval.receivedAtMs ?? m.createdAtMs,
+          dispatchId: nil))
+      }
+    }
+    for job in memoryJobs.values {
+      guard let approval = job.approval else { continue }
+      items.append(confirmationItem(
+        kind: "memory", containerId: job.id, messageId: "-",
+        approval: approval, member: job.accountAlias,
+        group: job.kind == "restore" ? "记忆恢复" : "记忆备份",
+        sinceMs: approval.receivedAtMs ?? nowMs(),
+        dispatchId: nil))
+    }
+    items.sort { (($0["sinceMs"] as? Int64) ?? 0) < (($1["sinceMs"] as? Int64) ?? 0) }
+    return [
+      "confirmations": items,
+      "remoteApprovalAllowed": store.settings.relay.allowRemoteApproval,
+      "serverNowMs": nowMs(),
+    ]
+  }
+
+  /// Signed remote decision on a confirmation card. Bound devices only
+  /// (legacy/LAN callers are rejected here even though they keep other
+  /// historical methods), Mac opt-in required, decision must be one of
+  /// the card's own options, card must be inside the remote window,
+  /// and the phone signs the decision with its device identity key.
+  /// Returns as soon as the decision is accepted and audited; the
+  /// resumed turn runs in the background and its outcome is written
+  /// back into the audit record. Never auto-approves: every path that
+  /// is not an explicit signed decision leaves the card waiting.
+  private func handleDecideConfirmation(
+    params: [String: Any], caller: RelayCaller
+  ) -> (ok: Bool, data: Any?, error: String?) {
+    guard case .boundDevice(let deviceId) = caller else {
+      return (false, nil, "method_not_allowed: 远程审批仅限已绑定设备")
+    }
+    guard store.settings.relay.allowRemoteApproval else {
+      return (false, nil, "approval_not_allowed: Mac 未开启「允许绑定手机审批确认卡」，请回 Mac 处理")
+    }
+    guard let device = store.settings.relay.devices.first(where: { $0.deviceId == deviceId })
+    else {
+      return (false, nil, "device_revoked: 该设备未绑定或已被撤销")
+    }
+    guard let cardId = (params["cardId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !cardId.isEmpty, cardId.count <= 512,
+          let decision = (params["decision"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !decision.isEmpty, decision.count <= 64,
+          let clientRequestId = (params["clientRequestId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !clientRequestId.isEmpty, clientRequestId.count <= 128,
+          let ts = (params["ts"] as? NSNumber)?.int64Value,
+          let sigB64 = params["sig"] as? String, !sigB64.isEmpty
+    else {
+      return (false, nil, "invalid_params: cardId/decision/clientRequestId/ts/sig 必填")
+    }
+    guard abs(nowMs() - ts) <= 90_000 else {
+      return (false, nil, "clock_skew: 手机与电脑系统时间偏差超过 90 秒")
+    }
+    // Idempotent retry: same device + clientRequestId returns the
+    // original acceptance without deciding twice.
+    if let prior = store.approvalAudit.last(where: {
+      $0.deviceId == deviceId && $0.clientRequestId == clientRequestId
+    }) {
+      return (true, [
+        "accepted": true, "deduped": true, "auditId": prior.id,
+        "decision": prior.decision, "result": prior.result,
+      ], nil)
+    }
+    // Verify the decision signature against the registered identity key.
+    let signText = "musemux-remote/v2/decide\n\(deviceId)\n\(cardId)\n\(decision)\n\(clientRequestId)\n\(ts)"
+    guard let idPubDer = RemoteCrypto.b64urlDecode(device.idPub),
+          let deviceKey = try? P256.Signing.PublicKey(derRepresentation: idPubDer),
+          let sigDer = RemoteCrypto.b64urlDecode(sigB64),
+          let signature = try? P256.Signing.ECDSASignature(derRepresentation: sigDer),
+          deviceKey.isValidSignature(signature, for: Data(signText.utf8))
+    else {
+      return (false, nil, "bad_signature: 审批决定签名校验失败，已拒绝")
+    }
+    // Locate the exact card (approvalId is part of cardId, so a stale
+    // card can never decide a newer card in the same message).
+    let parts = cardId.split(separator: ":", maxSplits: 3).map(String.init)
+    guard parts.count == 4 else {
+      return (false, nil, "invalid_params: cardId 格式不正确")
+    }
+    let (kind, containerId, messageId, approvalId) = (parts[0], parts[1], parts[2], parts[3])
+    var approval: GroupApprovalRecord?
+    var member = ""
+    var groupName = ""
+    var sinceMs: Int64 = 0
+    switch kind {
+    case "group":
+      if let group = store.groupChats.first(where: { $0.id == containerId }),
+         let m = group.messages.first(where: { $0.id == messageId }),
+         m.status == "waiting_approval",
+         let ap = m.protocolApproval, ap.approvalId == approvalId {
+        approval = ap; member = m.senderName; groupName = group.name
+        sinceMs = ap.receivedAtMs ?? m.createdAtMs
+      }
+    case "direct":
+      if let chat = store.directChats.first(where: { $0.id == containerId }),
+         let m = chat.messages.first(where: { $0.id == messageId }),
+         m.status == "waiting_approval",
+         let ap = m.protocolApproval, ap.approvalId == approvalId {
+        approval = ap; member = m.senderName; groupName = chat.title
+        sinceMs = ap.receivedAtMs ?? m.createdAtMs
+      }
+    case "memory":
+      if let job = memoryJobs[containerId],
+         let ap = job.approval, ap.approvalId == approvalId {
+        approval = ap; member = job.accountAlias
+        groupName = job.kind == "restore" ? "记忆恢复" : "记忆备份"
+        sinceMs = ap.receivedAtMs ?? nowMs()
+      }
+    default:
+      return (false, nil, "invalid_params: 未知确认卡类型")
+    }
+    guard let approval else {
+      return (false, nil, "not_found: 确认卡已失效或已被处理，请刷新列表")
+    }
+    guard let option = approval.options.first(where: { $0.decision == decision }) else {
+      return (false, nil, "invalid_params: 该决策不在确认卡选项中，已拒绝")
+    }
+    guard nowMs() <= sinceMs + Self.remoteApprovalWindowMs else {
+      return (false, nil, "card_expired: 确认卡已超过远程审批时限（60 分钟），请回 Mac 处理；超时不会自动批准")
+    }
+    guard !decidingConfirmationIds.contains(cardId) else {
+      return (false, nil, "host_busy: 该确认卡正在处理中，请稍候刷新")
+    }
+    decidingConfirmationIds.insert(cardId)
+    let auditId = UUID().uuidString.lowercased()
+    store.approvalAudit.append(ApprovalAuditRecord(
+      id: auditId, atMs: nowMs(), deviceId: deviceId,
+      deviceName: device.deviceName, kind: kind, member: member,
+      group: groupName, decision: decision, decisionLabel: option.label,
+      summary: String(approval.summary.prefix(500)),
+      clientRequestId: clientRequestId, result: "accepted", resultAtMs: nil))
+    if store.approvalAudit.count > 200 {
+      store.approvalAudit.removeFirst(store.approvalAudit.count - 200)
+    }
+    notice = "已收到手机审批：「\(member)」\(option.label)（\(device.deviceName)）"
+    persistAndEmit()
+    // Resume in the background: approve-resume can run for minutes,
+    // far beyond the phone RPC timeout. Outcome lands in the audit.
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      var result = "resumed"
+      do {
+        switch kind {
+        case "group":
+          _ = try await self.decideGroupApproval(
+            groupId: containerId, msgId: messageId, decision: decision)
+          if let group = self.store.groupChats.first(where: { $0.id == containerId }),
+             let m = group.messages.first(where: { $0.id == messageId }) {
+            result = m.status == "waiting_approval" ? "waiting_again"
+              : (m.status == "error" ? "error" : "resumed")
+          }
+        case "direct":
+          _ = try await self.decideDirectApproval(
+            chatId: containerId, msgId: messageId, decision: decision)
+          if let chat = self.store.directChats.first(where: { $0.id == containerId }),
+             let m = chat.messages.first(where: { $0.id == messageId }) {
+            result = m.status == "waiting_approval" ? "waiting_again"
+              : (m.status == "error" ? "error" : "resumed")
+          }
+        default:
+          _ = try await self.decideMemoryApproval(
+            jobId: containerId, decision: decision)
+          result = self.memoryJobs[containerId]?.approval != nil
+            ? "waiting_again" : "resumed"
+        }
+      } catch {
+        result = "error"
+      }
+      self.decidingConfirmationIds.remove(cardId)
+      if let idx = self.store.approvalAudit.firstIndex(where: { $0.id == auditId }) {
+        self.store.approvalAudit[idx].result = result
+        self.store.approvalAudit[idx].resultAtMs = nowMs()
+      }
+      self.persistAndEmit()
+      self.relayService?.sendBoundEvent(
+        event: "confirmation.decided",
+        data: ["cardId": cardId, "decision": decision, "result": result])
+    }
+    return (true, [
+      "accepted": true, "auditId": auditId, "decision": decision,
+      "member": member, "group": groupName,
+    ], nil)
+  }
+
+  /// §7 method set, shared by bound devices (whitelist-enforced by the
+  /// caller) and legacy/LAN callers. Calls DispatchApiController internals
+  /// in-process; the loopback dispatch token never leaves the Mac.
+  private func handleDispatchRelayRpc(
+    method: String, params: [String: Any], caller: RelayCaller
+  ) async -> (ok: Bool, data: Any?, error: String?) {
+    switch method {
+    case "relay.hostInfo":
+      return (true, [
+        "hostName": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+        "appVersion": currentAppVersion(),
+        "protocol": 2,
+        "capabilities": ["dispatch", "confirmations-list", "confirmations-approve", "remote-ui"],
+        "remoteApprovalAllowed": store.settings.relay.allowRemoteApproval,
+      ], nil)
+
+    case "relay.dispatchMembers":
+      return (true, dispatchMembersPayload(), nil)
+
+    case "relay.dispatchGroups":
+      return (true, dispatchGroupsPayload(), nil)
+
+    case "relay.dispatchCreateGroup":
+      let name = ((params["name"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty, name.count <= 32 else {
+        return (false, nil, "invalid_params: name 必填且不超过 32 字符")
+      }
+      var body: [String: Any] = ["name": name]
+      if let members = params["members"] as? [String] { body["members"] = members }
+      do {
+        return (true, try dispatchApiCreateGroup(body), nil)
+      } catch {
+        return (false, nil, "invalid_params: \(error.localizedDescription)")
+      }
+
+    case "relay.dispatch":
+      if params["attachments"] != nil {
+        return (false, nil, "invalid_params: 远程派活不接受 Mac 本地路径附件")
+      }
+      let text = ((params["text"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else {
+        return (false, nil, "invalid_params: text 必填")
+      }
+      guard text.count <= 8000 else {
+        return (false, nil, "invalid_params: text 不超过 8000 字符")
+      }
+      guard let clientRequestId = (params["clientRequestId"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+        !clientRequestId.isEmpty, clientRequestId.count <= 128
+      else {
+        return (false, nil, "invalid_params: clientRequestId 必填（UUID，用于幂等去重）")
+      }
+      let dedupeKey = RemoteCrypto.sha256Hex(
+        Data("\(caller.dedupeScope)\n\(clientRequestId)".utf8))
+      let now = nowMs()
+      store.settings.relay.dispatchDedupe.removeAll { now - $0.createdAtMs > 86_400_000 }
+      if let hit = store.settings.relay.dispatchDedupe.first(where: { $0.key == dedupeKey }) {
+        var data: [String: Any] = [
+          "dispatchId": hit.dispatchId, "group": hit.group,
+          "status": "running", "deduped": true,
+        ]
+        data["member"] = hit.member ?? NSNull()
+        return (true, data, nil)
+      }
+      if let inFlight = boundDispatchInFlight[dedupeKey] {
+        return await inFlight.value
+      }
+      var body: [String: Any] = ["text": text]
+      if let group = params["group"] as? String { body["group"] = group }
+      if let member = params["member"] as? String { body["member"] = member }
+      let task = Task { @MainActor [weak self] () -> (ok: Bool, data: Any?, error: String?) in
+        guard let self else { return (false, nil, "internal: 桌面端正在关闭") }
+        do {
+          let result = try await self.dispatchApiDispatch(body)
+          if let dispatchId = result["dispatchId"] as? String {
+            self.store.settings.relay.dispatchDedupe.append(RelayDispatchDedupeRecord(
+              key: dedupeKey, dispatchId: dispatchId,
+              group: (result["group"] as? String) ?? "",
+              member: result["member"] as? String,
+              createdAtMs: nowMs()))
+            if self.store.settings.relay.dispatchDedupe.count > 500 {
+              self.store.settings.relay.dispatchDedupe.removeFirst(
+                self.store.settings.relay.dispatchDedupe.count - 500)
+            }
+            self.persistAndEmit()
+          }
+          return (true, result, nil)
+        } catch {
+          return (false, nil, "invalid_params: \(error.localizedDescription)")
+        }
+      }
+      boundDispatchInFlight[dedupeKey] = task
+      let result = await task.value
+      boundDispatchInFlight.removeValue(forKey: dedupeKey)
+      return result
+
+    case "relay.dispatchStatus", "relay.dispatchReplies":
+      guard let dispatchId = (params["dispatchId"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines), !dispatchId.isEmpty
+      else {
+        return (false, nil, "invalid_params: dispatchId 必填")
+      }
+      guard let payload = dispatchStatusPayload(dispatchId) else {
+        return (false, nil, "not_found: 未知 dispatchId（可能已随电脑重启失效）")
+      }
+      let stripped = stripLocalPaths(payload) as? [String: Any] ?? payload
+      if method == "relay.dispatchReplies" {
+        return (true, [
+          "dispatchId": dispatchId,
+          "replies": stripped["replies"] ?? [],
+        ], nil)
+      }
+      return (true, stripped, nil)
+
+    case "relay.dispatchNudge":
+      guard let dispatchId = (params["dispatchId"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines), !dispatchId.isEmpty
+      else {
+        return (false, nil, "invalid_params: dispatchId 必填")
+      }
+      let text = params["text"] as? String
+      if let text, text.count > 8000 {
+        return (false, nil, "invalid_params: text 不超过 8000 字符")
+      }
+      do {
+        return (true, try await dispatchApiNudge(dispatchId, text: text), nil)
+      } catch {
+        return (false, nil, "not_found: \(error.localizedDescription)")
+      }
+
+    case "relay.confirmations":
+      return (true, relayConfirmationsPayload(), nil)
+
+    case "relay.decideConfirmation":
+      return handleDecideConfirmation(params: params, caller: caller)
+
+    default:
+      return (false, nil, "method_not_allowed: \(method)")
+    }
+  }
+
+  /// Persist a bound-device registry mutation reported by RelayService.
+  /// Deliberately does NOT applyConfig (that restarts the relay socket).
+  private func applyBoundDeviceEvent(_ event: BoundDeviceEvent) {
+    switch event {
+    case .registered(let record):
+      store.settings.relay.devices.removeAll { $0.deviceId == record.deviceId }
+      store.settings.relay.devices.append(record)
+      notice = "已绑定设备「\(record.deviceName)」，手机可远程派活（审批需另行开启）"
+      persistAndEmit()
+    case .seen(let deviceId, let atMs):
+      if let idx = store.settings.relay.devices.firstIndex(where: { $0.deviceId == deviceId }) {
+        store.settings.relay.devices[idx].lastSeenAtMs = atMs
+        persistAndEmit()
+      }
+    case .pairFailedAttempts(let count):
+      if store.settings.relay.pairFailedAttempts != count {
+        store.settings.relay.pairFailedAttempts = count
+        persistAndEmit()
+      }
+    case .pendingRevokesFlushed:
+      if !store.settings.relay.pendingRelayRevokes.isEmpty {
+        store.settings.relay.pendingRelayRevokes = []
+        persistAndEmit()
+      }
+    }
+  }
+
+  /// 2s tick while bound sessions exist: push dispatch.updated /
+  /// confirmation.pending on change only (phones reconcile by status
+  /// after reconnect, so events are best-effort).
+  private func tickBoundRelayEvents() {
+    // Self-test demo accounts have no cookies, so Mac probing flips
+    // them to logged_out and clears quota; restore the seed so the
+    // phone UI acceptance shows the intended states. Demo only.
+    if remoteSelfTestAutoConfirm {
+      let demoQuota = ["selftest-acc-main": 82, "selftest-acc-1": 64,
+                       "selftest-acc-2": 23]
+      for idx in store.accounts.indices {
+        if let q = demoQuota[store.accounts[idx].id] {
+          if store.accounts[idx].authState == "logged_out" {
+            store.accounts[idx].authState = "authenticated"
+          }
+          if store.accounts[idx].quotaPercent == nil {
+            store.accounts[idx].quotaPercent = q
+            store.accounts[idx].quotaText = "剩余 \(q)%"
+          }
+        }
+      }
+    }
+    guard store.settings.relay.enabled,
+          let svc = relayService, svc.hasBoundSessions() else {
+      lastBoundEventSignature = ""
+      lastConfirmationKeys = []
+      return
+    }
+    let confirmations = relayConfirmationsPayload()
+    let confItems = (confirmations["confirmations"] as? [[String: Any]]) ?? []
+    let confKeys = Set(confItems.compactMap { ($0["cardId"] as? String) ?? ($0["messageId"] as? String) })
+    let recent = dispatchRecords.values
+      .sorted { $0.createdAtMs > $1.createdAtMs }
+      .prefix(20)
+    let statuses: [[String: Any]] = recent.compactMap { rec in
+      guard let payload = dispatchStatusPayload(rec.id) else { return nil }
+      return [
+        "dispatchId": rec.id,
+        "status": (payload["status"] as? String) ?? "running",
+        "nudges": (payload["nudges"] as? Int) ?? 0,
+      ]
+    }
+    // Remote-host UI signature: account auth/bot/quota, group message
+    // count + last message id/status, active account. Any change
+    // pushes ui.updated so the phone re-pulls snapshot/chat/group
+    // immediately instead of waiting for its poll heartbeat.
+    let uiSignature = store.accounts.map {
+      "\($0.id)|\($0.authState)|\(accountBotStates[$0.id] ?? "idle")|\($0.quotaPercent.map(String.init) ?? "-")|\($0.quotaText ?? "")"
+    }.joined(separator: ";")
+      + "#" + store.groupChats.map { g in
+        "\(g.id)|\(g.messages.count)|\(g.messages.last?.id ?? "")|\(g.messages.last?.status ?? "")|\(g.messages.last?.content.count ?? 0)"
+      }.joined(separator: ";")
+      + "#" + (activeAccountId ?? "")
+    let signatureObj: [String: Any] = [
+      "confirmations": Array(confKeys).sorted(),
+      "dispatches": statuses.map {
+        "\($0["dispatchId"] ?? ""):\($0["status"] ?? ""):\($0["nudges"] ?? 0)"
+      },
+      "ui": uiSignature,
+    ]
+    let signature = (try? JSONSerialization.data(
+      withJSONObject: signatureObj, options: [.sortedKeys]))
+      .map { String(data: $0, encoding: .utf8) ?? "" } ?? ""
+    guard signature != lastBoundEventSignature else { return }
+    let hadBaseline = !lastBoundEventSignature.isEmpty
+    lastBoundEventSignature = signature
+    if hadBaseline {
+      svc.sendBoundEvent(event: "dispatch.updated", data: [
+        "dispatches": statuses, "confirmations": confItems,
+      ])
+      svc.sendBoundEvent(event: "ui.updated", data: [
+        "accounts": store.accounts.count,
+        "groups": store.groupChats.count,
+      ])
+      if !confKeys.subtracting(lastConfirmationKeys).isEmpty {
+        svc.sendBoundEvent(event: "confirmation.pending", data: confirmations)
+      }
+    }
+    lastConfirmationKeys = confKeys
+  }
+
+  /// Headless bound-device acceptance test:
+  ///   MuseMux --remote-selftest <config.json>
+  /// Config: {relayUrl, roomId, pairPayloadFile, expectedBoundRpcs,
+  ///          timeoutSeconds}. Use with MUSE_SWITCHER_DATA_DIR pointing at
+  /// a throwaway dir. Prints SELFTEST JSON lines (never secrets: the
+  /// one-time pairing payload goes to pairPayloadFile only). Auto-confirms
+  /// pairing in place of the Mac SAS click; exits 0 after the expected
+  /// number of bound RPCs, 2 on timeout, 3 on bad config.
+  func runRemoteSelfTest(configPath: String) async -> Int32 {
+    let logFile = ((try? Data(contentsOf: URL(fileURLWithPath: configPath)))
+      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["logFile"] as? String
+    func emit(_ obj: [String: Any]) {
+      if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+         let line = String(data: data, encoding: .utf8) {
+        print("SELFTEST \(line)")
+        fflush(stdout)
+        if let logFile {
+          let text = "SELFTEST \(line)\n"
+          if let handle = FileHandle(forWritingAtPath: logFile) {
+            handle.seekToEndOfFile()
+            handle.write(Data(text.utf8))
+            try? handle.close()
+          } else {
+            try? text.write(toFile: logFile, atomically: true, encoding: .utf8)
+          }
+        }
+      }
+    }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let relayUrl = cfg["relayUrl"] as? String,
+          let roomId = cfg["roomId"] as? String,
+          let payloadFile = cfg["pairPayloadFile"] as? String else {
+      emit(["error": "bad config"])
+      return 3
+    }
+    let expectedRpcs = (cfg["expectedBoundRpcs"] as? NSNumber)?.intValue ?? 1
+    let timeoutSeconds = (cfg["timeoutSeconds"] as? NSNumber)?.doubleValue ?? 120
+    let seedCards = (cfg["seedApprovalCards"] as? NSNumber)?.intValue ?? 0
+    let seedDelay = (cfg["seedApprovalDelaySeconds"] as? NSNumber)?.doubleValue ?? 0
+    let expectedDecisions = (cfg["expectedApprovalDecisions"] as? NSNumber)?.intValue ?? 0
+    emit(["event": "crypto_vector", "ok": RemoteCrypto.verifyTestVector()])
+
+    setenv("MUSEMUX_EPHEMERAL_HOST_IDENTITY", "1", 1)
+    remoteSelfTestAutoConfirm = true
+    remoteSelfTestBoundRpcCount = 0
+    store.settings.relay.allowRemoteApproval = true
+    store.settings.relay.enabled = true
+    store.settings.relay.relayUrl = relayUrl
+    store.settings.relay.roomId = roomId
+    persistAndEmit()
+    relayService?.applyConfig(store.settings.relay)
+
+    // Optional UI demo seed (1.12.0): fake accounts with quota + a group
+    // with finished replies/files, so emulator acceptance can verify
+    // drawer/quota/chat/group rendering over the real relay. Only with
+    // a throwaway MUSE_SWITCHER_DATA_DIR; names are clearly demo data.
+    if (cfg["seedUiDemo"] as? NSNumber)?.boolValue == true {
+      let demoAccounts: [(String, String, Int)] = [
+        ("selftest-acc-main", "主号（自测）", 82),
+        ("selftest-acc-1", "小一（自测）", 64),
+        ("selftest-acc-2", "小二（自测）", 23),
+      ]
+      for (id, alias, quota) in demoAccounts
+      where !store.accounts.contains(where: { $0.id == id }) {
+        store.accounts.append(MuseAccountRecord(
+          id: id, alias: alias, email: nil, displayName: nil, note: "",
+          createdAtMs: nowMs(), autoAlias: false, proxyUrl: nil,
+          timezone: nil, avatarUrl: nil,
+          quotaText: "剩余 \(quota)%", quotaPercent: quota,
+          quotaDetail: nil, authState: "authenticated",
+          cookieExpiresAtMs: nil, cookieSessionOnly: false,
+          lastSyncedAtMs: nowMs(), pinned: id == "selftest-acc-main"))
+      }
+      activeAccountId = "selftest-acc-main"
+      let demoGroupId = "selftest-ui-group"
+      if !store.groupChats.contains(where: { $0.id == demoGroupId }) {
+        let members = demoAccounts.map { MemberKey(kind: "muse", id: $0.0) }
+        let t = nowMs()
+        store.groupChats.append(GroupChatRecord(
+          id: demoGroupId, name: "示例群（自测）", members: members,
+          createdAtMs: t,
+          messages: [
+            GroupChatMessage(
+              id: "selftest-ui-m1", role: "user", sender: nil,
+              senderName: "我",
+              content: "（自测任务）做一张雪山日出图，完成后回报。",
+              createdAtMs: t - 120_000, status: "done", targets: [],
+              error: nil, channel: nil, protocolApproval: nil),
+            GroupChatMessage(
+              id: "selftest-ui-m2", role: "assistant",
+              sender: members[1], senderName: "小一（自测）",
+              content: "（自测回复）已生成雪山日出图，见附件；成片 9:16，时长 8 秒。",
+              createdAtMs: t - 60_000, status: "done", targets: [],
+              error: nil,
+              artifacts: [
+                GroupArtifact(
+                  id: "selftest-ui-a1", kind: "image", url: nil,
+                  localPath: nil,
+                  dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAAFDElEQVR42u3dsZGbUBRA0S3BoUOVoBIUOSbeiBIogRIogRIogRKI3I4NXgt7ZEYIeB+x1mFuysB8/pkhgff2JevGTsG1fec0XSZqNpYtqH68PKDqpiJN5VAZWzVTsa56ZfmdmuCGjdKmqbv2BjDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDPBmwHk3dgqu7Tun6TJRs7ElT6d+vDyg6qYiTeVQGVs1U7GuemX3VrkJLutr09RdAxhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhjgaMA/vr8/HsAAA3wIwIvcTkkGGGCAnwF4I91ZxgADDHASwIF07zAGGGCA4wEn0vuvYYABBjgScFK6/zIGGGCAwwDvpnc0DDDAAMcA3lnvRwADDHAA4KfoTWAYYIBfD/AT9UYbBhjgFwP8dL2hhgEGGGCAZwAX3dgpuLbvnKbLRM3GsgUtGIiXB3T7plmkqRwqY6tm+nP5g+j9bbjIN5f1tWnqrgEM8CEAH0pvkGGAAQYYYIABPjjgA+qNMAwwwAADDDDARwZ8WL2bDQMMMMAAAwwwwAADDHA84IPr3WYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAH2PTDAAAMMMMAAAwwwwAD7KyXAAAMMMMAAm8xgMgPAAAN8cMBlN3YKru07p+kyUbOxbEH14+UB3Q7lLNJUDgUf1UzF2LH0lvnmsr42Td01gAE+CuDjGI7QCzDAAAMMMMCfCPARDAfpBRjglwT8XMNxegEG+FUBP8twqF6AAX5hwPsbroP1AgzwawPe03CvF2CAAQ4GvAPjD7oAAwxwKsDpDP+tF2CAAU4FOJzxDV2AAQY4OeAQxpN0AQYY4J0Af1QvlFz/OuWOXoABBnhXwKsCGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIAB/nSAq27sFFzbd07TZaJmY9mC6sfLA6puKtJUDpWxVTOtvNl6ZfmdmuCyvjZN3TWAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhjgWMB1N3YKru07p+kyUbOxbEH14+UB3e61Ik3lUBlbNVOxrnpl95a5CS7ra9PUXQMYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEG+CUBf33/JumTBrAEsCSAJQEsASwJYEkASwJYAlgSwJIAlgCWBLAkgCUBLAEsCWBJAEsCWAJYEsCSAJYAlgSwJIAlASwBLAlgSQBLAlgCWBLAkgCWAJYEsCSAJQEsASwJYEkASwBbBQlgSQBLAlgCWBLAkgCWBLD0P/UTA3y4x/SvobcAAAAASUVORK5CYII=",
+                  mimeType: "image/png", sizeBytes: 1349,
+                  createdAtMs: t - 60_000, name: "雪山日出.png",
+                  saveError: nil),
+              ], channel: "protocol", protocolApproval: nil),
+            GroupChatMessage(
+              id: "selftest-ui-m3", role: "assistant",
+              sender: members[2], senderName: "小二（自测）",
+              content: "（自测回复）文案已备好：雪山之巅，第一缕光。话题 #雪山 #日出 #muse",
+              createdAtMs: t - 30_000, status: "done", targets: [],
+              error: nil, channel: "protocol", protocolApproval: nil),
+          ],
+          sharedContext: "", sharedSkills: [], memberRoles: [],
+          workflowMode: "parallel", maxRelayHops: 2, threadBindings: []))
+      }
+      remoteSelfTestDemoChats["selftest-acc-main"] = [
+        ["role": "user", "content": "（自测）帮我把今天的抖音计划列一下"],
+        ["role": "assistant",
+         "content": "（自测回复）今天 4 条：1 条唱歌任务（口型对齐）、三宫格、雪山大场景、圣诞市集夜景。发布前等你确认。"],
+      ]
+      remoteSelfTestDemoTitles["selftest-acc-main"] = "抖音计划（自测）"
+      persistAndEmit()
+      emit(["event": "ui_demo_seeded", "accounts": store.accounts.count,
+            "groups": store.groupChats.count])
+    }
+
+    // Optional seeded confirmation cards for the phone-approval E2E:
+    // provider musemux-selftest, decided locally (see decideGroupApproval).
+    if seedCards > 0 {
+      Task { @MainActor [weak self] in
+        if seedDelay > 0 {
+          try? await Task.sleep(nanoseconds: UInt64(seedDelay * 1_000_000_000))
+        }
+        guard let self else { return }
+        let groupId = "selftest-approval-group"
+        let member = MemberKey(kind: "muse", id: "selftest-account")
+        var msgs: [GroupChatMessage] = []
+        for i in 1...seedCards {
+          msgs.append(GroupChatMessage(
+            id: "selftest-msg-\(i)", role: "assistant", sender: member,
+            senderName: "自测账号", content: "", createdAtMs: nowMs(),
+            status: "waiting_approval", targets: [], error: nil,
+            channel: "protocol",
+            protocolApproval: GroupApprovalRecord(
+              provider: "musemux-selftest",
+              approvalId: "selftest-approval-\(i)",
+              conversationId: nil, dispatchId: nil,
+              displayHint: "自测确认卡 \(i)",
+              messageRevision: nil, allowAlwaysScope: nil,
+              inputMode: nil, inputPlaceholder: nil,
+              summary: "自测操作 \(i)：模拟工具请求发送一条测试消息（无真实副作用）",
+              options: [
+                GroupApprovalOption(label: "允许", decision: "allow_once", destructive: false),
+                GroupApprovalOption(label: "拒绝", decision: "deny", destructive: true),
+              ],
+              sessionId: nil, receivedAtMs: nowMs())))
+        }
+        self.store.groupChats.removeAll { $0.id == groupId }
+        self.store.groupChats.append(GroupChatRecord(
+          id: groupId, name: "自测审批群", members: [member],
+          createdAtMs: nowMs(), messages: msgs, sharedContext: "",
+          sharedSkills: [], memberRoles: [], workflowMode: "parallel",
+          maxRelayHops: 2, threadBindings: []))
+        self.persistAndEmit()
+        emit(["event": "approval_cards_seeded", "count": seedCards])
+      }
+    }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    var payloadWritten = false
+    while Date() < deadline {
+      if !payloadWritten, let svc = relayService, svc.isRemoteConnected() {
+        if let err = svc.startAndroidPairing() {
+          emit(["event": "pairing_start_error", "error": err])
+          return 2
+        }
+        relayState = svc.currentState()
+        if let manualFile = cfg["manualCodeFile"] as? String,
+           let code = relayState.androidManualCode {
+          try? code.write(toFile: manualFile, atomically: true, encoding: .utf8)
+          try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: manualFile)
+        }
+        if let payload = relayState.androidPairPayload {
+          do {
+            try payload.write(toFile: payloadFile, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes(
+              [.posixPermissions: 0o600], ofItemAtPath: payloadFile)
+          } catch {
+            emit(["error": "cannot write pair payload file"])
+            return 3
+          }
+          payloadWritten = true
+          emit([
+            "event": "pair_payload_ready",
+            "hostDeviceId": relayState.hostDeviceId ?? "",
+          ])
+        }
+      }
+      let decisionsDone = store.approvalAudit.filter {
+        $0.result != "accepted"
+      }.count
+      if remoteSelfTestBoundRpcCount >= expectedRpcs
+        && decisionsDone >= expectedDecisions {
+        emit([
+          "event": "done", "boundRpcs": remoteSelfTestBoundRpcCount,
+          "devices": store.settings.relay.devices.count,
+          "approvalDecisions": store.approvalAudit.map {
+            [
+              "member": $0.member, "group": $0.group,
+              "decision": $0.decision, "result": $0.result,
+              "deviceName": $0.deviceName,
+            ] as [String: Any]
+          },
+          "groupStatuses": store.groupChats
+            .first(where: { $0.id == "selftest-approval-group" })?
+            .messages.map(\.status) ?? [],
+        ])
+        return 0
+      }
+      try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+    emit([
+      "event": "timeout", "boundRpcs": remoteSelfTestBoundRpcCount,
+      "payloadWritten": payloadWritten,
+      "devices": store.settings.relay.devices.count,
+    ])
+    return 2
+  }
+
+  private func handleRelayRpc(method: String, params: [String: Any], caller: RelayCaller) async -> (ok: Bool, data: Any?, error: String?) {
+    if case .boundDevice(let deviceId) = caller {
+      remoteSelfTestBoundRpcCount += 1
+      guard Self.boundRelayMethods.contains(method) else {
+        return (false, nil, "method_not_allowed: 绑定设备只能调用派活与远程界面接口")
+      }
+      guard boundRateLimitOk(deviceId: deviceId, method: method) else {
+        return (false, nil, "rate_limited: 请求过于频繁，请稍后再试")
+      }
+      if method == "relay.sendChat" || method == "relay.sendGroup" {
+        let text = ((params["text"] as? String) ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 8000 else {
+          return (false, nil, "invalid_params: text 必填且不超过 8000 字符")
+        }
+        if params["attachments"] != nil {
+          return (false, nil, "invalid_params: 远程发送不接受 Mac 本地路径附件")
+        }
+      }
+      // Dispatch/confirmation set has its own handler; the remote-host
+      // UI set shares the legacy switch below (same payloads as PWA).
+      let dispatchSet: Set<String> = [
+        "relay.hostInfo", "relay.dispatchMembers", "relay.dispatchGroups",
+        "relay.dispatchCreateGroup", "relay.dispatch", "relay.dispatchStatus",
+        "relay.dispatchReplies", "relay.dispatchNudge", "relay.confirmations",
+        "relay.decideConfirmation",
+      ]
+      if dispatchSet.contains(method) {
+        return await handleDispatchRelayRpc(method: method, params: params, caller: caller)
+      }
+    } else if Self.boundRelayMethods.contains(method)
+      && !["relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
+           "relay.sendChat", "relay.newChat", "relay.listThreads",
+           "relay.selectThread", "relay.getGroup", "relay.sendGroup",
+           "relay.setGroupWorkflow", "relay.refreshQuota"].contains(method) {
+      return await handleDispatchRelayRpc(method: method, params: params, caller: caller)
+    }
+    // Self-test demo chat (seedUiDemo): canned replies for fake
+    // accounts only, after whitelist + rate-limit checks above.
+    if remoteSelfTestAutoConfirm,
+       let accId = params["accountId"] as? String,
+       accId.hasPrefix("selftest-acc-"),
+       ["relay.getChat", "relay.loadEarlierChat", "relay.sendChat",
+        "relay.newChat", "relay.listThreads", "relay.selectThread"]
+        .contains(method) {
+      switch method {
+      case "relay.sendChat":
+        let text = ((params["text"] as? String) ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        var msgs = remoteSelfTestDemoChats[accId] ?? []
+        msgs.append(["role": "user", "content": text])
+        remoteSelfTestDemoChats[accId] = msgs
+        remoteSelfTestDemoGenerating.insert(accId)
+        Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: 2_500_000_000)
+          guard let self else { return }
+          var cur = self.remoteSelfTestDemoChats[accId] ?? []
+          cur.append([
+            "role": "assistant",
+            "content": "（自测回复）已收到：「\(text.prefix(60))」。这是模拟器验收的演示回复，经中继实时同步到手机。",
+          ])
+          self.remoteSelfTestDemoChats[accId] = cur
+          self.remoteSelfTestDemoGenerating.remove(accId)
+          self.relayService?.sendBoundEvent(
+            event: "ui.updated", data: ["demoChat": accId])
+        }
+        return (true, ["sent": true, "accountId": accId], nil)
+      case "relay.newChat":
+        remoteSelfTestDemoChats[accId] = []
+        remoteSelfTestDemoTitles[accId] = "新对话（自测）"
+        return (true, ["ok": true], nil)
+      case "relay.listThreads":
+        return (true, [
+          "accountId": accId, "title": "Muse",
+          "threads": [
+            ["title": remoteSelfTestDemoTitles[accId] ?? "抖音计划（自测）",
+             "href": "https://muse.ai/selftest/main", "preview": "",
+             "active": true, "unread": false, "isSideChat": false],
+            ["title": "雪山方案（自测旁聊）",
+             "href": "https://muse.ai/selftest/side", "preview": "",
+             "active": false, "unread": true, "isSideChat": true],
+          ],
+          "sideChats": [], "spaces": [], "navTabs": [],
+        ], nil)
+      case "relay.selectThread":
+        let label = (params["label"] as? String) ?? "Muse"
+        remoteSelfTestDemoTitles[accId] = label
+        return (true, [
+          "accountId": accId, "title": label,
+          "isGenerating": remoteSelfTestDemoGenerating.contains(accId),
+          "hasPendingApproval": false,
+          "messages": remoteSelfTestDemoChats[accId] ?? [],
+        ], nil)
+      default: // getChat / loadEarlierChat
+        return (true, [
+          "accountId": accId,
+          "title": remoteSelfTestDemoTitles[accId] ?? "Muse",
+          "isGenerating": remoteSelfTestDemoGenerating.contains(accId),
+          "hasPendingApproval": false,
+          "messages": remoteSelfTestDemoChats[accId] ?? [],
+        ], nil)
+      }
+    }
     do {
       switch method {
       case "relay.snapshot":
@@ -6561,7 +7593,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "url": (obj["url"] as? String) ?? (entry.webView.url?.absoluteString ?? "https://muse.ai/"),
           "isGenerating": (obj["isGenerating"] as? Bool) ?? (accountBotStates[accId] == "working"),
           "hasPendingApproval": (obj["hasPendingApproval"] as? Bool) ?? (accountBotStates[accId] == "needs_auth"),
-          "messages": (obj["messages"] as? [[String: Any]]) ?? [],
+          "messages": sanitizeRelayMessages((obj["messages"] as? [[String: Any]]) ?? []),
         ]
         return (true, data, nil)
 
@@ -6580,7 +7612,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "url": (obj["url"] as? String) ?? (entry.webView.url?.absoluteString ?? "https://muse.ai/"),
           "isGenerating": (obj["isGenerating"] as? Bool) ?? (accountBotStates[accId] == "working"),
           "hasPendingApproval": (obj["hasPendingApproval"] as? Bool) ?? (accountBotStates[accId] == "needs_auth"),
-          "messages": (obj["messages"] as? [[String: Any]]) ?? [],
+          "messages": sanitizeRelayMessages((obj["messages"] as? [[String: Any]]) ?? []),
         ]
         return (true, data, nil)
 
@@ -6846,7 +7878,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "url": (chatObj["url"] as? String) ?? (entry.webView.url?.absoluteString ?? "https://muse.ai/"),
           "isGenerating": (chatObj["isGenerating"] as? Bool) ?? (accountBotStates[accId] == "working"),
           "hasPendingApproval": (chatObj["hasPendingApproval"] as? Bool) ?? (accountBotStates[accId] == "needs_auth"),
-          "messages": (chatObj["messages"] as? [[String: Any]]) ?? [],
+          "messages": sanitizeRelayMessages((chatObj["messages"] as? [[String: Any]]) ?? []),
         ], nil)
 
       case "relay.navigateSection":
@@ -6981,11 +8013,38 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
             "id": m.id,
             "role": m.role,
             "senderName": m.senderName,
-            "content": m.content,
+            "content": String(m.content.prefix(12_000)),
             "status": m.status,
             "createdAtMs": m.createdAtMs,
           ]
           if let err = m.error { item["error"] = err }
+          // File/attachment metadata for the phone: never localPath;
+          // inline image only when small enough for the relay frame.
+          var files: [[String: Any]] = []
+          for a in m.artifacts ?? [] {
+            var f: [String: Any] = ["kind": a.kind]
+            if let n = a.name { f["name"] = n }
+            if let u = a.url { f["url"] = u }
+            if let sz = a.sizeBytes { f["sizeBytes"] = sz }
+            if a.kind == "image", let d = a.dataUrl,
+               d.hasPrefix("data:image/"), d.count <= 180_000 {
+              f["imageDataUrl"] = d
+            }
+            files.append(f)
+          }
+          for att in m.attachments ?? [] {
+            var f: [String: Any] = [
+              "kind": att.effectiveKind, "name": att.name,
+            ]
+            if let sz = att.sizeBytes { f["sizeBytes"] = sz }
+            if att.effectiveKind == "image",
+               att.dataUrl.hasPrefix("data:image/"),
+               att.dataUrl.count <= 180_000 {
+              f["imageDataUrl"] = att.dataUrl
+            }
+            files.append(f)
+          }
+          if !files.isEmpty { item["files"] = Array(files.prefix(12)) }
           return item
         }
         return (true, [
@@ -6998,12 +8057,64 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "messages": msgs,
         ], nil)
 
+      case "relay.setGroupWorkflow":
+        // Phone 协作模式 switch: same store + valid set as the Mac
+        // workflow bar (updateGroupWorkflow), maxRelayHops preserved
+        // unless explicitly sent. Bound + LAN callers both land here.
+        guard let gid = params["groupId"] as? String,
+              let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else {
+          return (false, nil, "群聊不存在")
+        }
+        let rawMode = (params["workflowMode"] as? String) ?? ""
+        let validModes = Set(["parallel", "review", "a2a_relay", "commander"])
+        guard validModes.contains(rawMode) else {
+          return (false, nil, "invalid_params: workflowMode 须为 parallel/commander/review/a2a_relay")
+        }
+        store.groupChats[idx].workflowMode = rawMode
+        if let hops = (params["maxRelayHops"] as? NSNumber)?.intValue {
+          store.groupChats[idx].maxRelayHops = max(1, min(3, hops))
+        }
+        _ = persistAndEmit()
+        return (true, [
+          "ok": true, "groupId": gid, "workflowMode": rawMode,
+          "maxRelayHops": store.groupChats[idx].maxRelayHops,
+        ], nil)
+
       case "relay.sendGroup":
         guard let gid = params["groupId"] as? String else { return (false, nil, "缺少 groupId") }
         let text = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return (false, nil, "消息不能为空") }
-        _ = try await sendGroupMessage(groupId: gid, content: text, targetMembers: nil, autoChannels: nil)
-        return (true, ["ok": true], nil)
+        guard let groupIdx = store.groupChats.firstIndex(where: { $0.id == gid }) else {
+          return (false, nil, "群聊不存在")
+        }
+        // 协作模式 may ride along with the send so the dispatch below
+        // uses the phone-selected mode even if the switch raced it.
+        if let rawMode = params["workflowMode"] as? String,
+           Set(["parallel", "review", "a2a_relay", "commander"]).contains(rawMode),
+           store.groupChats[groupIdx].workflowMode != rawMode {
+          store.groupChats[groupIdx].workflowMode = rawMode
+          _ = persistAndEmit()
+        }
+        // Optional @targets (member display names from the phone);
+        // unknown names are ignored, empty result = whole group.
+        // mentionAll (@全体成员） explicitly targets every member.
+        var targetMembers: [MemberKey]? = nil
+        let group = store.groupChats[groupIdx]
+        if (params["mentionAll"] as? Bool) == true {
+          targetMembers = group.members
+        } else if let names = params["targets"] as? [String], !names.isEmpty {
+          let resolved = group.members.filter { member in
+            names.contains(resolveMemberDisplayName(member))
+          }
+          if !resolved.isEmpty { targetMembers = resolved }
+        }
+        _ = try await sendGroupMessage(groupId: gid, content: text, targetMembers: targetMembers, autoChannels: nil)
+        return (true, [
+          "ok": true,
+          "workflowMode": store.groupChats[groupIdx].workflowMode,
+          "mentionAll": (params["mentionAll"] as? Bool) ?? false,
+          "targets": (targetMembers ?? []).map { resolveMemberDisplayName($0) },
+        ], nil)
 
       case "relay.mobileMirror":
         guard let accId = params["accountId"] as? String,

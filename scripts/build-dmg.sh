@@ -10,7 +10,7 @@ fi
 APP_PATH="${1:-$ROOT_DIR/dist/MuseMux.app}"
 VER="${2:-$(node -p "require('$ROOT_DIR/package.json').version")}"
 ARCH="$(uname -m)"
-OUT_DMG="${3:-$ROOT_DIR/dist/release-${VER}/Muse-Switcher-${VER}-macOS-${ARCH}.dmg}"
+OUT_DMG="${3:-$ROOT_DIR/dist/release-${VER}/MuseMux-${VER}-macOS-${ARCH}.dmg}"
 VOL_NAME="MuseMux"
 
 if [ "$NO_REBUILD" -eq 0 ] && [ "$APP_PATH" = "$ROOT_DIR/dist/MuseMux.app" ]; then
@@ -105,7 +105,7 @@ hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT_DMG" >/de
 echo "Built branded DMG: $OUT_DMG ($(du -sh "$OUT_DMG" | awk '{print $1}'))"
 
 # Also build macOS .zip bundle required by in-app auto-updater
-OUT_ZIP="$(dirname "$OUT_DMG")/Muse-Switcher-${VER}-macOS-${ARCH}.zip"
+OUT_ZIP="$(dirname "$OUT_DMG")/MuseMux-${VER}-macOS-${ARCH}.zip"
 rm -f "$OUT_ZIP"
 ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$OUT_ZIP"
 echo "Built updater ZIP: $OUT_ZIP ($(du -sh "$OUT_ZIP" | awk '{print $1}'))"

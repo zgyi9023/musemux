@@ -254,7 +254,7 @@ extension AppController {
     // rely on the server-side session history of this title only.
     let isFirst = chat.messages.filter { $0.role == "user" }.count <= 1
     let prompt = isFirst
-      ? "（这是 Switcher 单聊会话，与任何群聊上下文无关。请直接回答用户。）\n\n\(content)"
+      ? "（这是 MuseMux 单聊会话，与任何群聊上下文无关。请直接回答用户。）\n\n\(content)"
       : content
 
     let attachDir = userDataDir.appendingPathComponent("protocol-attach-\(replyId)", isDirectory: true)
@@ -354,6 +354,7 @@ extension AppController {
   func decideDirectApproval(chatId: String, msgId: String, decision: String) async throws -> ManagerSnapshot {
     guard let cIdx = store.directChats.firstIndex(where: { $0.id == chatId }),
           let mIdx = store.directChats[cIdx].messages.firstIndex(where: { $0.id == msgId }),
+          store.directChats[cIdx].messages[mIdx].status == "waiting_approval",
           let approval = store.directChats[cIdx].messages[mIdx].protocolApproval,
           let sender = store.directChats[cIdx].messages[mIdx].sender, sender.kind == "muse" else {
       throw AppError("未找到待确认的协议审批")

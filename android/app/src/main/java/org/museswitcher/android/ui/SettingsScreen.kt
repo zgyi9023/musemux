@@ -97,6 +97,7 @@ fun SettingsScreen(
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (ReleaseUpdateInfo) -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenKeepAliveGuide: () -> Unit = {},
 ) {
     var davUrl by remember(settings.webDav.url) { mutableStateOf(settings.webDav.url) }
     var davUser by remember(settings.webDav.username) { mutableStateOf(settings.webDav.username) }
@@ -260,6 +261,31 @@ fun SettingsScreen(
                     checked = notificationsActive,
                     onCheckedChange = onToggleNotifications,
                 )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            AppLang.bi(isEn, "保活与审批通知设置", "Keep-alive & approval alerts"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            AppLang.bi(
+                                isEn,
+                                "通知权限、后台保活、电池优化与自启动引导（远程审批用）",
+                                "Notification, keep-alive, battery and autostart guide for remote approval",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(onClick = onOpenKeepAliveGuide) {
+                        Text(AppLang.bi(isEn, "打开", "Open"))
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
                 SettingsToggleRow(
                     title = AppLang.bi(isEn, "启动时自动检查更新", "Check for updates on launch"),
@@ -729,7 +755,7 @@ fun SettingsScreen(
             // 5. About & In-App Update Card
             SettingsSectionCard(
                 icon = Icons.Default.Info,
-                title = "Muse Switcher Android",
+                title = "MuseMux for Android",
                 subtitle = AppLang.bi(
                     isEn,
                     "当前版本 v${BuildConfig.VERSION_NAME} · MIT 免费开源",
@@ -747,7 +773,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     ) { Text(AppLang.bi(isEn, "检查更新", "Check Updates")) }
                     OutlinedButton(
-                        onClick = { onOpenUrl("https://github.com/lucaisgrowing/muse-switcher") },
+                        onClick = { onOpenUrl("https://github.com/zgyi9023/musemux") },
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f),
                     ) { Text("GitHub") }

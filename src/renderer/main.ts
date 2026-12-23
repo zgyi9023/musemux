@@ -780,7 +780,7 @@ function diagnoseRelayLogText(raw: string): {
       status: "err",
       title: "当前目录缺少中继配置文件（wrangler.toml）",
       reason: "终端没有处于 relay-worker 目录内。",
-      solution: "请先进入 muse-switcher 仓库的 relay-worker 目录再执行部署。",
+      solution: "请先进入 MuseMux 仓库的 relay-worker 目录再执行部署。",
       fixCommand: "cd relay-worker && npx wrangler deploy",
     };
   }
@@ -1467,7 +1467,7 @@ function renderSidebar(): string {
 
     const cards =
       snapshot.accounts.length === 0
-        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无 Muse 账号。<br/>点击右上角「添加账号」开始使用。</div>`
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无账号。<br/>添加后可隔离登录、群聊派活并查看额度。</div>`
         : filtered.length === 0
           ? `<div class="hint-text" style="padding:16px 8px;text-align:center">未找到匹配的账号。</div>`
           : filtered.map(({ acc, idx }) => renderAccountCard(acc, idx)).join("");
@@ -1516,7 +1516,7 @@ function renderSidebar(): string {
   if (snapshot.activeSection === "groups") {
     const groupCards =
       snapshot.groupChats.length === 0
-        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无群聊。<br/>将多个 Muse 账号或外部 Agent 拉入同一群聊协作。</div>`
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无群聊。<br/>新建后可向多个账号派活，原生协议带名会话不串话。</div>`
         : snapshot.groupChats
             .map((g) => {
               const active = snapshot!.activeGroupId === g.id;
@@ -1633,9 +1633,9 @@ function renderAccountsStage(): string {
           <div class="atelier-card">
             <div class="atelier-left">
               <div class="atelier-emblem">${BRAND_LOGO_SVG}</div>
-              <div class="atelier-kicker">MUSE SWITCHER · MACOS NATIVE</div>
-              <h2>在一个桌面里，<br/>并行驾驭多个 Muse</h2>
-              <p>告别浏览器反复扫码与 Cookie 串号。为每个 Meta Muse 账号分配独立 WebKit 容器、独立代理与额度探测，同时支持多号群聊与 SKILL.md 扩展。</p>
+              <div class="atelier-kicker">MUSEMUX · MACOS NATIVE</div>
+              <h2>多个 Muse，<br/>一个桌面调度</h2>
+              <p>每个账号独立容器隔离登录、互不串号；群聊派活走原生协议带名会话，额度看板与记忆备份一处管理。手机绑定后可远程派活、审批确认卡，确认卡不会自动批准。</p>
               <div class="atelier-actions">
                 <button class="btn primary" id="btn-empty-add">${ICO.plus} 登录或导入 Muse 账号</button>
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} 迁移旧版扩展备份</button>
@@ -1654,22 +1654,22 @@ function renderAccountsStage(): string {
                 <div class="atelier-step">
                   <div class="step-num">01</div>
                   <div>
-                    <strong>原生容器隔离</strong>
-                    <span>每个账号独占独立 WKWebsiteDataStore、Cookie、代理与时区，无刷新秒切不串号。</span>
+                    <strong>多账号隔离</strong>
+                    <span>独立 WKWebsiteDataStore、Cookie 与代理，切换不串号，额度一处看清。</span>
                   </div>
                 </div>
                 <div class="atelier-step">
                   <div class="step-num">02</div>
                   <div>
-                    <strong>多号协同群聊</strong>
-                    <span>将多个 Muse 与外部 API/CLI 拉入同一群聊，支持并行讨论、评审流与按额度智能选号。</span>
+                    <strong>群聊派活不串话</strong>
+                    <span>原生协议为每个群建带名专属会话；发送结果不明先对账，不盲目重发。</span>
                   </div>
                 </div>
                 <div class="atelier-step">
                   <div class="step-num">03</div>
                   <div>
-                    <strong>技能与插件工作流</strong>
-                    <span>兼容标准 SKILL.md、页内 /slash 技能补全、工具权限自动审批与对话一键导出。</span>
+                    <strong>记忆备份与远程审批</strong>
+                    <span>账号记忆可加密备份与恢复；绑定手机可远程派活并审批确认卡，决定留痕、绝不自动批准。</span>
                   </div>
                 </div>
               </div>
@@ -4114,7 +4114,7 @@ function renderSyncStage(): string {
             <div class="panel-card-desc">兼容坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV 服务（公网强制 HTTPS，局域网支持 HTTP）。</div>
             <div class="field">
               <label>WebDAV 目录地址</label>
-              <input id="wd-url" class="input" placeholder="例如 https://dav.jianguoyun.com/dav/muse-switcher/" value="${esc(wd.url)}" />
+              <input id="wd-url" class="input" placeholder="例如 https://dav.jianguoyun.com/dav/musemux/" value="${esc(wd.url)}" />
             </div>
             <div class="field-row">
               <div class="field" style="flex:1">
@@ -4692,6 +4692,86 @@ function renderModal(): string {
     const activeLanBase = lanUrls[safeIdx] || "";
     const activeLanPairUrl = activeLanBase && cfg.token ? `${activeLanBase}/#pair=${cfg.token}` : st?.pairUrl || "";
     const remotePairUrl = st?.remotePairUrl || "";
+    const boundDevices = cfg.devices || [];
+    const boundOnline = new Set(st?.boundOnlineDeviceIds || []);
+    const pendingPairing = st?.pendingPairing || null;
+    const androidPayload = st?.androidPairPayload || "";
+    const fmtMs = (ms?: number | null) =>
+      ms ? new Date(ms).toLocaleString() : "—";
+    const androidSection = `
+      <div style="border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div>
+            <div style="font-weight:650;font-size:13.5px">Android App 设备绑定（远程派活与审批）</div>
+            <div class="hint-text">一次性配对码 + 两端校验码核对 + 本机确认后绑定；手机可派活/查状态/催办，不能看对话、不能操作终端/文件，可单设备撤销。确认卡审批需在下方单独开启。</div>
+          </div>
+          ${
+            androidPayload || pendingPairing
+              ? `<button class="btn sm" id="btn-cancel-android-pair">取消配对</button>`
+              : `<button class="btn sm primary" id="btn-start-android-pair" ${cfg.enabled && cfg.relayUrl ? "" : "disabled"}>添加 Android 设备</button>`
+          }
+        </div>
+        ${
+          pendingPairing
+            ? `<div style="background:var(--panel-subtle);border-radius:10px;padding:12px;text-align:center">
+                <div style="font-weight:650">「${esc(pendingPairing.deviceName)}」正在请求绑定</div>
+                <div class="hint-text">请核对手机上显示的校验码与下方一致，再点确认绑定：</div>
+                <div style="font-size:34px;font-weight:800;letter-spacing:6px;margin:6px 0">${esc(pendingPairing.sas)}</div>
+                <div style="display:flex;gap:8px;justify-content:center">
+                  <button class="btn sm primary" id="btn-confirm-pairing">校验码一致，确认绑定</button>
+                  <button class="btn sm" id="btn-reject-pairing">拒绝</button>
+                </div>
+              </div>`
+            : androidPayload
+              ? `<div class="relay-qr-wrap">
+                  <div class="relay-qr-box">${makeQrSvg(androidPayload)}</div>
+                  <div class="relay-qr-info">
+                    <div style="font-weight:650;font-size:13.5px">用 MuseMux Android App 扫码绑定</div>
+                    <div class="hint-text">配对码 5 分钟内有效、只能用一次（${esc(fmtMs(st?.androidPairExpiresAtMs))} 前）。扫码后手机与本机会各显示 6 位校验码，核对一致后在本机确认。</div>
+                    <div class="hint-text">无法扫码时在手机手输：短码 <strong style="font-size:15px;letter-spacing:2px">${esc(st?.androidManualCode || "")}</strong>（安全性弱于扫码）</div>
+                    <div class="relay-url-box">中继 ${esc(cfg.relayUrl)}<br/>房间 ${esc(cfg.roomId)}</div>
+                  </div>
+                </div>`
+              : `<div class="hint-text">${cfg.enabled ? (cfg.relayUrl ? "点「添加 Android 设备」生成一次性配对二维码。" : "先在上方填写并保存中继地址。") : "先开启上方手机互联开关（默认关闭，开启后才会连接中继）。"}</div>`
+        }
+        ${
+          boundDevices.length
+            ? `<div style="display:flex;flex-direction:column;gap:6px">
+                ${boundDevices
+                  .map(
+                    (d) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel-subtle);border-radius:10px;padding:8px 10px">
+                      <div>
+                        <span style="font-weight:650">${esc(d.deviceName)}</span>
+                        <span class="hint-text">${boundOnline.has(d.deviceId) ? "● 在线" : "○ 离线"} · 绑定于 ${esc(fmtMs(d.createdAtMs))} · 最近连接 ${esc(fmtMs(d.lastSeenAtMs))}</span>
+                      </div>
+                      <button class="btn sm" data-revoke-device="${esc(d.deviceId)}" data-device-name="${esc(d.deviceName)}">撤销</button>
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="hint-text">尚无已绑定设备。</div>`
+        }
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel-subtle);border-radius:10px;padding:10px">
+          <div>
+            <div style="font-weight:650">允许已绑定手机审批确认卡</div>
+            <div class="hint-text">默认关闭。开启后，绑定手机可查看待确认详情（账号/操作/摘要）并批准或拒绝；决定经设备密钥签名、二次确认并留痕，超时不自动批准。关闭后确认卡只能在本机处理。</div>
+          </div>
+          <button class="btn sm ${cfg.allowRemoteApproval ? "primary" : ""}" id="btn-toggle-remote-approval">${cfg.allowRemoteApproval ? "已开启 · 点击关闭" : "开启远程审批"}</button>
+        </div>
+        ${
+          (snapshot.approvalAudit || []).length
+            ? `<div style="display:flex;flex-direction:column;gap:6px">
+                <div style="font-weight:650">远程审批记录（最近 ${Math.min(10, (snapshot.approvalAudit || []).length)} 条）</div>
+                ${[...(snapshot.approvalAudit || [])].slice(-10).reverse().map((a) => `
+                  <div style="background:var(--panel-subtle);border-radius:10px;padding:8px 10px">
+                    <div><span style="font-weight:650">${esc(a.member)}</span> · ${esc(a.group)} · ${esc(a.decisionLabel)} <span class="hint-text">${esc(a.result === "resumed" ? "已继续" : a.result === "waiting_again" ? "又有新确认卡" : a.result === "error" ? "恢复失败" : "已受理")}</span></div>
+                    <div class="hint-text">${esc(fmtMs(a.atMs))} · ${esc(a.deviceName)} · ${esc(a.summary.slice(0, 80))}</div>
+                  </div>`).join("")}
+              </div>`
+            : `<div class="hint-text">暂无远程审批记录。</div>`
+        }
+      </div>
+    `;
 
     const statusBadge = !cfg.enabled
       ? `<span class="relay-status-pill">未开启</span>`
@@ -4740,7 +4820,7 @@ function renderModal(): string {
                 <div class="relay-qr-wrap">
                   <div class="relay-qr-box">${makeQrSvg(activeLanPairUrl)}</div>
                   <div class="relay-qr-info">
-                    <div style="font-weight:650;font-size:13.5px">手机相机扫码即用（可添加到主屏幕）</div>
+                    <div style="font-weight:650;font-size:13.5px">用 MuseMux App 内扫码局域网直连（或手机浏览器打开，可添加到主屏幕）</div>
                     ${
                       lanUrls.length > 1
                         ? `<div class="field" style="margin:0">
@@ -4769,14 +4849,14 @@ function renderModal(): string {
                 <label style="margin:0;white-space:nowrap">监听端口</label>
                 <input id="m-relay-port" class="input" type="number" min="1024" max="65535" value="${esc(rm.portInput)}" style="width:110px" />
                 <button class="btn sm" id="btn-save-relay-port">应用端口</button>
-                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网</span>
+                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网；App 内扫此码直连，扫中继码则走公网加密中继。连不上时检查 Mac 防火墙是否允许 MuseMux 接入连接</span>
               </div>
             `
                 : `
               <div class="field" style="margin:0">
                 <label>Cloudflare Worker 中继地址（AES-256-GCM 端到端加密，服务器看不到明文）</label>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <input id="m-relay-url" class="input mono" value="${esc(rm.relayUrlInput)}" placeholder="例如：wss://muse-switcher-relay.your-name.workers.dev" style="flex:1;min-width:220px" />
+                  <input id="m-relay-url" class="input mono" value="${esc(rm.relayUrlInput)}" placeholder="例如：https://relay.example.com（workers.dev 的 WS 可能被账号策略拦截，建议绑自定义域名）" style="flex:1;min-width:220px" />
                   <button class="btn sm" id="btn-test-relay-url" ${rm.testing ? "disabled" : ""}>${rm.testing ? "检测中…" : "测试中继"}</button>
                   <button class="btn sm primary" id="btn-save-relay-url" ${rm.testing ? "disabled" : ""}>保存并连接</button>
                 </div>
@@ -4849,14 +4929,15 @@ function renderModal(): string {
                     : ""
                 }
               </div>
+              ${androidSection}
               ${
                 cfg.enabled && remotePairUrl
                   ? `
                 <div class="relay-qr-wrap">
                   <div class="relay-qr-box">${makeQrSvg(remotePairUrl)}</div>
                   <div class="relay-qr-info">
-                    <div style="font-weight:650;font-size:13.5px">4G / 5G 外网端到端加密配对码</div>
-                    <div class="hint-text">加密密钥仅保存在二维码与本地设备中，中继服务器仅转发密文。</div>
+                    <div style="font-weight:650;font-size:13.5px">旧版手机网页配对码（legacy）</div>
+                    <div class="hint-text">⚠️ 此码等同密码：拿到它的人可完整控制所有账号（含批准确认卡），勿截图外传。Android App 请用上方设备绑定。加密密钥仅保存在二维码与本地设备中，中继服务器仅转发密文。</div>
                     <div class="relay-url-box">${esc(remotePairUrl)}</div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
                       <button class="btn sm primary" id="btn-copy-remote-pair">复制外网配对链接</button>
@@ -4864,7 +4945,7 @@ function renderModal(): string {
                   </div>
                 </div>
               `
-                  : `<div class="hint-text" style="padding:16px;text-align:center;background:var(--panel-subtle);border-radius:12px">填入你的 Cloudflare Worker 中继地址并开启服务后，这里会生成外网端到端加密配对二维码。</div>`
+                  : `<div class="hint-text" style="padding:16px;text-align:center;background:var(--panel-subtle);border-radius:12px">旧版手机网页（legacy）配对码需自托管手机端页面后生成；Android App 绑定不需要，直接用上方「添加 Android 设备」。</div>`
               }
             `
             }
@@ -8640,7 +8721,14 @@ function bindEvents(): void {
     const cfg = snapshot?.settings.relay;
     document.getElementById("btn-relay-toggle")?.addEventListener("click", () => {
       const nextEnabled = !(cfg?.enabled);
-      void runAction(() => api.updateRelayConfig({ enabled: nextEnabled }));
+      void runAction(() =>
+        nextEnabled && !cfg?.relayUrl
+          ? api.updateRelayConfig({
+              enabled: true,
+              relayUrl: rm.relayUrlInput.trim(),
+            })
+          : api.updateRelayConfig({ enabled: nextEnabled })
+      );
     });
     document.getElementById("btn-relay-tab-lan")?.addEventListener("click", () => {
       rm.tab = "lan";
@@ -8768,8 +8856,32 @@ function bindEvents(): void {
       }
     });
     document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", () => {
-      if (!confirm("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。")) return;
+      if (!confirm("确定要重置配对密钥吗？旧二维码与已绑定的 Android 设备将立即作废，需要重新配对。")) return;
       void runAction(() => api.resetRelaySecrets());
+    });
+    document.getElementById("btn-start-android-pair")?.addEventListener("click", () => {
+      void runAction(() => api.startRelayPairing());
+    });
+    document.getElementById("btn-toggle-remote-approval")?.addEventListener("click", () => {
+      const next = !(snapshot?.settings.relay?.allowRemoteApproval ?? false);
+      if (next && !confirm("开启后，已绑定手机可远程批准/拒绝确认卡（决定签名留痕，绝不自动批准）。确定开启？")) return;
+      void runAction(() => api.updateRelayConfig({ allowRemoteApproval: next }));
+    });
+    document.getElementById("btn-cancel-android-pair")?.addEventListener("click", () => {
+      void runAction(() => api.cancelRelayPairing());
+    });
+    document.getElementById("btn-confirm-pairing")?.addEventListener("click", () => {
+      void runAction(() => api.confirmRelayPairing(), "已绑定该设备");
+    });
+    document.getElementById("btn-reject-pairing")?.addEventListener("click", () => {
+      void runAction(() => api.rejectRelayPairing());
+    });
+    document.querySelectorAll<HTMLElement>("[data-revoke-device]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const name = el.dataset.deviceName || "该设备";
+        if (!confirm(`确定撤销「${name}」的远程派活与审批权限吗？撤销后该手机需重新配对。`)) return;
+        void runAction(() => api.revokeRelayDevice(el.dataset.revokeDevice!));
+      });
     });
   }
 

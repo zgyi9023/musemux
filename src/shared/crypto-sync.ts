@@ -149,7 +149,7 @@ export function parseLegacyChromeExtensionExport(rawJson: string): {
     throw new Error("旧版扩展导出文件不是合法 JSON");
   }
   if (!parsed || typeof parsed !== "object" || !("profiles" in parsed)) {
-    throw new Error("未检测到旧版 Muse Switcher 扩展的 profiles 字段");
+    throw new Error("未检测到旧版扩展备份的 profiles 字段");
   }
   const profiles = (parsed as { profiles: Record<string, unknown> }).profiles;
   if (!profiles || typeof profiles !== "object") {

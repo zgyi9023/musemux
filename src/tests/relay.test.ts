@@ -58,7 +58,7 @@ test("Relay AES-256-GCM wire envelope matches Web Crypto / CryptoKit / Rust layo
   assert.equal(decoded.method, "relay.snapshot");
 });
 
-test("Relay worker advertises v2 authHeader, accepts Bearer/Subprotocol/legacy auth, and echoes subprotocol", async () => {
+test("Relay worker advertises v3 authHeader+deviceBinding, accepts Bearer/Subprotocol/legacy auth, and echoes subprotocol", async () => {
   const path = await import("node:path");
   const { pathToFileURL } = await import("node:url");
   const workerUrl = pathToFileURL(path.resolve(process.cwd(), "relay-worker/src/worker.js")).href;
@@ -70,21 +70,31 @@ test("Relay worker advertises v2 authHeader, accepts Bearer/Subprotocol/legacy a
   const worker = mod.default;
   const { RelayRoom } = mod;
 
-  // 1. /health reports v2 + authHeader: true
+  // 1. /health (+ /healthz alias) reports v3 + authHeader/deviceBinding
   const healthRes = await worker.fetch(new Request("https://relay.example.org/health"), {});
   assert.equal(healthRes.status, 200);
   const healthJson = await healthRes.json();
   assert.equal(healthJson.ok, true);
   assert.equal(healthJson.service, "muse-switcher-relay");
-  assert.equal(healthJson.version, 2);
+  assert.equal(healthJson.version, 3);
   assert.equal(healthJson.authHeader, true);
+  assert.equal(healthJson.deviceBinding, true);
+  const healthzRes = await worker.fetch(new Request("https://relay.example.org/healthz"), {});
+  assert.equal(healthzRes.status, 200);
 
   // 2. Mock Durable Object state + WebSocketPair + Response (Node's Fetch Response forbids 101)
   const origWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
   const origResponse = globalThis.Response;
   class MockWebSocketPair {
     0 = { send() {}, close() {} };
-    1 = { send() {}, close() {} };
+    1 = {
+      sent: [] as string[],
+      attachment: null as unknown,
+      send(msg: string) { this.sent.push(msg); },
+      close() {},
+      serializeAttachment(v: unknown) { this.attachment = v; },
+      deserializeAttachment() { return this.attachment; },
+    };
   }
   class PatchedResponse extends origResponse {
     public ws?: unknown;
@@ -111,6 +121,9 @@ test("Relay worker advertises v2 authHeader, accepts Bearer/Subprotocol/legacy a
         get: async (k: string) => store.get(k),
         put: async (k: string, v: unknown) => {
           store.set(k, v);
+        },
+        delete: async (k: string) => {
+          store.delete(k);
         },
       },
       acceptWebSocket(ws: unknown, tags: string[]) {
@@ -158,6 +171,33 @@ test("Relay worker advertises v2 authHeader, accepts Bearer/Subprotocol/legacy a
       })
     )) as unknown as PatchedResponse;
     assert.equal(rLegacy.customStatus, 101);
+
+    // Bound device: unregistered device connects as pending (101)...
+    const deviceId = "devtestdeviceid12345";
+    const rPending = (await room.fetch(
+      new Request(`https://relay.example.org/ws?room=room1234567890&role=client&device=${deviceId}`, {
+        headers: { Upgrade: "websocket" },
+      })
+    )) as unknown as PatchedResponse;
+    assert.equal(rPending.customStatus, 101);
+
+    // ...once the host registers an allow hash, the device must present
+    // its per-device token: missing/wrong -> 403, correct -> 101.
+    const deviceToken = "d".repeat(43);
+    const tokenHash = crypto.createHash("sha256").update(deviceToken).digest("hex");
+    store.set(`allow:${deviceId}`, tokenHash);
+    const rNoTok = await room.fetch(
+      new Request(`https://relay.example.org/ws?room=room1234567890&role=client&device=${deviceId}`, {
+        headers: { Upgrade: "websocket" },
+      })
+    );
+    assert.equal(rNoTok.status, 403);
+    const rDevTok = (await room.fetch(
+      new Request(`https://relay.example.org/ws?room=room1234567890&role=client&device=${deviceId}`, {
+        headers: { Upgrade: "websocket", Authorization: `Bearer ${deviceToken}` },
+      })
+    )) as unknown as PatchedResponse;
+    assert.equal(rDevTok.customStatus, 101);
   } finally {
     (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
     globalThis.Response = origResponse;

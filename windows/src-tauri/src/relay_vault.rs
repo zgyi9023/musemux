@@ -324,7 +324,7 @@ pub fn build_account_vault_documents(
   let trimmed_soul = soul_md.trim();
   let soul_body = if trimmed_soul.is_empty() {
     format!(
-      "# Soul · {}\n\n- 账号别名：{}\n- 备注：{}\n- 角色定位：通用 AI 协作助手（可在 Muse Switcher 共享接力库中自定义人设与长期记忆）\n",
+      "# Soul · {}\n\n- 账号别名：{}\n- 备注：{}\n- 角色定位：通用 AI 协作助手（可在 MuseMux 共享接力库中自定义人设与长期记忆）\n",
       account.alias,
       account.alias,
       if account.note.is_empty() { "无" } else { &account.note }

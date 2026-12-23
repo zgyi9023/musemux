@@ -293,15 +293,32 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  // Brand dot + Group Title
-  ctx.fillStyle = pal.accent;
-  drawRoundedRect(ctx, PAD + 22, y + 22, 10, 10, 3);
-  ctx.fill();
+  // MuseMux glyph + Group Title (six squares around the toggle hub)
+  {
+    const gx = PAD + 20, gy = y + 17, gs = 18, sq = gs * 0.205;
+    const squares: Array<[number, number, string]> = [
+      [0.5, 0.18, "#014791"], [0.22, 0.345, "#7ccbfc"], [0.78, 0.345, "#035cd8"],
+      [0.22, 0.655, "#5bbbfc"], [0.78, 0.655, "#027aed"], [0.5, 0.82, "#1a90f3"],
+    ];
+    for (const [fx, fy, color] of squares) {
+      ctx.fillStyle = color;
+      drawRoundedRect(ctx, gx + fx * gs - sq / 2, gy + fy * gs - sq / 2, sq, sq, sq * 0.28);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#0c1935";
+    ctx.beginPath();
+    ctx.arc(gx + gs / 2, gy + gs / 2, gs * 0.132, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(gx + gs * 0.548, gy + gs / 2, gs * 0.045, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   const groupTitle = redactEmails ? redactSensitiveText(group.name) : group.name;
   ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif';
   ctx.fillStyle = pal.text;
-  ctx.fillText(groupTitle.slice(0, 34), PAD + 40, y + 33);
+  ctx.fillText(groupTitle.slice(0, 34), PAD + 46, y + 33);
 
   const countLabel =
     selection.omittedEarlierCount > 0 || fit.omittedOverflowCount > 0

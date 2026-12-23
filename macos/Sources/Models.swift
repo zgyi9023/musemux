@@ -352,6 +352,26 @@ struct GroupApprovalOption: Codable, Equatable {
   var destructive: Bool?
 }
 
+/// Audit trail for remote (bound-device) confirmation-card decisions.
+/// Device-local only: never synced, never in .musebackup exports.
+/// One record per accepted decision; `result` is updated when the
+/// resumed turn finishes (accepted -> resumed | waiting_again | error).
+struct ApprovalAuditRecord: Codable, Equatable {
+  var id: String
+  var atMs: Int64
+  var deviceId: String
+  var deviceName: String
+  var kind: String // group | direct | memory
+  var member: String
+  var group: String
+  var decision: String
+  var decisionLabel: String
+  var summary: String
+  var clientRequestId: String
+  var result: String
+  var resultAtMs: Int64?
+}
+
 struct GroupApprovalRecord: Codable, Equatable {
   var provider: String
   var approvalId: String
@@ -659,6 +679,95 @@ func generateRelayE2EEKey() -> String {
     .replacingOccurrences(of: "=", with: "")
 }
 
+/// No built-in public relay: the user deploys their own Cloudflare Worker
+/// (relay-worker/, see docs/remote-relay.md) and fills its URL in settings.
+/// A previously configured relayUrl in the store is kept as-is. The relay
+/// stays OFF by default and nothing connects until the user enables it.
+let defaultRelayUrl = ""
+
+/// A bound remote device (Android native app) registered through the
+/// one-time pairing flow in docs/remote-relay.md §5. Stores only the
+/// device's public identity key and the SHA-256 hash of its per-device
+/// relay token — never the token itself.
+struct BoundRelayDevice: Codable, Equatable {
+  var deviceId: String
+  var idPub: String
+  var deviceName: String
+  var platform: String
+  var createdAtMs: Int64
+  var lastSeenAtMs: Int64
+  var scope: String
+  var relayTokenHash: String
+
+  enum CodingKeys: String, CodingKey {
+    case deviceId, idPub, deviceName, platform, createdAtMs, lastSeenAtMs, scope, relayTokenHash
+  }
+
+  init(
+    deviceId: String,
+    idPub: String,
+    deviceName: String,
+    platform: String,
+    createdAtMs: Int64,
+    lastSeenAtMs: Int64,
+    scope: String = "dispatch",
+    relayTokenHash: String
+  ) {
+    self.deviceId = deviceId
+    self.idPub = idPub
+    self.deviceName = deviceName
+    self.platform = platform
+    self.createdAtMs = createdAtMs
+    self.lastSeenAtMs = lastSeenAtMs
+    self.scope = scope
+    self.relayTokenHash = relayTokenHash
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+    idPub = try c.decodeIfPresent(String.self, forKey: .idPub) ?? ""
+    deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+    platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+    createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+    lastSeenAtMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenAtMs) ?? 0
+    scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? "dispatch"
+    relayTokenHash = try c.decodeIfPresent(String.self, forKey: .relayTokenHash) ?? ""
+  }
+}
+
+/// Persisted idempotency record for bound-device `relay.dispatch`
+/// (deviceId+clientRequestId, 24h) so a phone retry after a Mac restart
+/// still cannot dispatch twice. Key is SHA-256 hex of the pair.
+struct RelayDispatchDedupeRecord: Codable, Equatable {
+  var key: String
+  var dispatchId: String
+  var group: String
+  var member: String?
+  var createdAtMs: Int64
+
+  enum CodingKeys: String, CodingKey {
+    case key, dispatchId, group, member, createdAtMs
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    key = try c.decodeIfPresent(String.self, forKey: .key) ?? ""
+    dispatchId = try c.decodeIfPresent(String.self, forKey: .dispatchId) ?? ""
+    group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+    member = try c.decodeIfPresent(String.self, forKey: .member)
+    createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+  }
+
+  init(key: String, dispatchId: String, group: String, member: String?, createdAtMs: Int64) {
+    self.key = key
+    self.dispatchId = dispatchId
+    self.group = group
+    self.member = member
+    self.createdAtMs = createdAtMs
+  }
+}
+
 struct RelayConfig: Codable, Equatable {
   var enabled: Bool
   var port: Int
@@ -667,17 +776,28 @@ struct RelayConfig: Codable, Equatable {
   var roomId: String
   var e2eeKey: String
   var mobileBaseUrl: String
+  // Bound-device (remote-relay v2) additions; decodeIfPresent defaults keep
+  // old stores loading unchanged. Only ever appended to, never repurposed.
+  var devices: [BoundRelayDevice] = []
+  // Remote confirmation-card approval by bound devices. Opt-in on the
+  // Mac, default OFF: pairing alone (granted for dispatch) does not
+  // silently gain approval power after an app update.
+  var allowRemoteApproval: Bool = false
+  var pendingRelayRevokes: [String] = []
+  var pairFailedAttempts: Int = 0
+  var dispatchDedupe: [RelayDispatchDedupeRecord] = []
 
   enum CodingKeys: String, CodingKey {
     case enabled, port, token, relayUrl, roomId, e2eeKey, mobileBaseUrl
+    case devices, allowRemoteApproval, pendingRelayRevokes, pairFailedAttempts, dispatchDedupe
   }
 
   init(
     enabled: Bool = false,
     port: Int = 17420,
     token: String = generateRandomHex(16),
-    relayUrl: String = "",
-    roomId: String = generateRandomHex(12),
+    relayUrl: String = defaultRelayUrl,
+    roomId: String = generateRandomHex(16),
     e2eeKey: String = generateRelayE2EEKey(),
     mobileBaseUrl: String = ""
   ) {
@@ -699,12 +819,27 @@ struct RelayConfig: Codable, Equatable {
     token = tok.count >= 12 ? tok : generateRandomHex(16)
     relayUrl = (try c.decodeIfPresent(String.self, forKey: .relayUrl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let rid = (try c.decodeIfPresent(String.self, forKey: .roomId) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    roomId = rid.count >= 12 ? rid : generateRandomHex(12)
+    roomId = rid.count >= 12 ? rid : generateRandomHex(16)
     let key = (try c.decodeIfPresent(String.self, forKey: .e2eeKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     e2eeKey = key.count >= 32 ? key : generateRelayE2EEKey()
     let base = (try c.decodeIfPresent(String.self, forKey: .mobileBaseUrl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     mobileBaseUrl = (base == "https://museswitcher.org/mobile/") ? "" : base // migrate old upstream default to unconfigured
+    devices = ((try? c.decodeIfPresent([BoundRelayDevice].self, forKey: .devices)) ?? nil) ?? []
+    allowRemoteApproval = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteApproval) ?? false
+    pendingRelayRevokes = ((try? c.decodeIfPresent([String].self, forKey: .pendingRelayRevokes)) ?? nil) ?? []
+    pairFailedAttempts = (try c.decodeIfPresent(Int.self, forKey: .pairFailedAttempts)) ?? 0
+    dispatchDedupe = ((try? c.decodeIfPresent([RelayDispatchDedupeRecord].self, forKey: .dispatchDedupe)) ?? nil) ?? []
   }
+}
+
+/// A pairing handshake waiting for the user to compare the SAS code on
+/// both screens and confirm on this Mac (docs/remote-relay.md §5.2).
+struct RelayPendingPairing: Codable, Equatable {
+  var deviceId: String
+  var deviceName: String
+  var platform: String
+  var sas: String
+  var expiresAtMs: Int64
 }
 
 struct RelayState: Codable, Equatable {
@@ -717,6 +852,15 @@ struct RelayState: Codable, Equatable {
   var lastClientAtMs: Int64?
   var connectedPeers: Int
   var error: String?
+  // Bound-device pairing (transient, snapshot-only; never persisted).
+  // androidPairPayload carries the one-time pairing token for the QR code
+  // shown in the local UI — same trust level as pairUrl above.
+  var androidPairPayload: String? = nil
+  var androidManualCode: String? = nil
+  var androidPairExpiresAtMs: Int64? = nil
+  var hostDeviceId: String? = nil
+  var pendingPairing: RelayPendingPairing? = nil
+  var boundOnlineDeviceIds: [String] = []
 
   static func idle(port: Int = 17420) -> RelayState {
     RelayState(
@@ -1307,12 +1451,14 @@ struct MuseStoreFile: Codable {
   // P1 direct chats (additive; old stores decode as empty).
   var directChats: [DirectChatRecord] = []
   var activeDirectChatId: String?
+  // Remote-approval audit trail (device-local, capped; old stores empty).
+  var approvalAudit: [ApprovalAuditRecord] = []
 
   enum CodingKeys: String, CodingKey {
     case version, accounts, lastActiveAccountId, groupChats, externalAgents
     case museCodeProviders, activeMuseCodeProviderId, museCodeProxyEnabled, museCodeProxyPort
     case skills, plugins, quickPrompts, siteAdapterOverrides, settings, syncState, memoryBackups
-    case directChats, activeDirectChatId
+    case directChats, activeDirectChatId, approvalAudit
   }
 
   init(
@@ -1351,6 +1497,7 @@ struct MuseStoreFile: Codable {
     memoryBackups = try c.decodeIfPresent([MemoryBackupRecord].self, forKey: .memoryBackups) ?? []
     directChats = try c.decodeIfPresent([DirectChatRecord].self, forKey: .directChats) ?? []
     activeDirectChatId = try c.decodeIfPresent(String.self, forKey: .activeDirectChatId)
+    approvalAudit = try c.decodeIfPresent([ApprovalAuditRecord].self, forKey: .approvalAudit) ?? []
   }
 }
 
@@ -1391,6 +1538,8 @@ struct ManagerSnapshot: Codable {
   // P1 direct chats
   var directChats: [DirectChatRecord] = []
   var activeDirectChatId: String?
+  // Remote-approval audit trail (newest last, capped in store).
+  var approvalAudit: [ApprovalAuditRecord] = []
 }
 
 func defaultQuickPrompts() -> [QuickPromptRecord] {

@@ -76,7 +76,7 @@ jobs:
             throw "NSIS installer not found in $nsisDir"
           }
           New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
-          $outName = "Muse-Switcher-$ver-Windows-x64-setup.exe"
+          $outName = "MuseMux-$ver-Windows-x64-setup.exe"
           $outPath = Join-Path "dist-windows" $outName
           Copy-Item -Path $exe.FullName -Destination $outPath -Force
           $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLower()
@@ -87,7 +87,7 @@ jobs:
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: muse-switcher-windows-x64
+          name: musemux-windows-x64
           path: dist-windows/*
           if-no-files-found: error
 

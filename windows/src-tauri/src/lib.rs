@@ -54,9 +54,9 @@ pub fn run() {
   tauri::Builder::default()
     .manage(Arc::clone(&mgr))
     .setup(move |app| {
-      let show_item = MenuItemBuilder::with_id("tray_toggle", "显示 / 隐藏 Muse Switcher").build(app)?;
+      let show_item = MenuItemBuilder::with_id("tray_toggle", "显示 / 隐藏 MuseMux").build(app)?;
       let upd_item = MenuItemBuilder::with_id("tray_update", "检查更新…").build(app)?;
-      let quit_item = MenuItemBuilder::with_id("tray_quit", "退出 Muse Switcher").build(app)?;
+      let quit_item = MenuItemBuilder::with_id("tray_quit", "退出 MuseMux").build(app)?;
       let tray_menu = MenuBuilder::new(app)
         .item(&show_item)
         .item(&upd_item)
@@ -66,7 +66,7 @@ pub fn run() {
 
       let mgr_tray = Arc::clone(&mgr);
       let mut tray_builder = TrayIconBuilder::new()
-        .tooltip("Muse Switcher")
+        .tooltip("MuseMux")
         .menu(&tray_menu)
         .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
           "tray_toggle" => toggle_main_window(app_handle),
@@ -99,7 +99,7 @@ pub fn run() {
       let _ = tray_builder.build(app)?;
 
       let main_window = tauri::window::WindowBuilder::new(app, "main")
-        .title("Muse Switcher")
+        .title("MuseMux")
         .inner_size(1360.0, 880.0)
         .min_inner_size(980.0, 640.0)
         .build()?;
@@ -155,6 +155,6 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![muse_dispatch])
     .build(tauri::generate_context!())
-    .expect("error while building Muse Switcher Windows app")
+    .expect("error while building MuseMux Windows app")
     .run(|_, _| {});
 }

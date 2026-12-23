@@ -129,7 +129,7 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(parsed)
             .method("OPTIONS", null)
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseMuxAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -148,7 +148,7 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(url)
             .put(envelopeJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseMuxAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -165,7 +165,7 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseMuxAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -204,7 +204,7 @@ object WebDavSync {
 
     private fun syncRequest(cfg: WebDavConfig, relativePath: String): Request.Builder {
         val b = Request.Builder().url(resolveSyncUrl(cfg, relativePath))
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseMuxAndroid/1.0")
         authHeader(cfg)?.let { b.header("Authorization", it) }
         return b
     }
@@ -252,9 +252,9 @@ object WebDavSync {
 
     suspend fun fetchLatestRelease(currentVersion: String): ReleaseUpdateInfo = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest")
+            .url("https://api.github.com/repos/zgyi9023/musemux/releases/latest")
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "MuseSwitcherAndroid/$currentVersion")
+            .header("User-Agent", "MuseMuxAndroid/$currentVersion")
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
@@ -278,7 +278,7 @@ object WebDavSync {
             val safeHtmlUrl = if (isTrustedUrl(dto.htmlUrl)) {
                 dto.htmlUrl
             } else {
-                "https://github.com/lucaisgrowing/muse-switcher/releases"
+                "https://github.com/zgyi9023/musemux/releases"
             }
             ReleaseUpdateInfo(
                 tagName = dto.tagName,
@@ -308,8 +308,8 @@ object WebDavSync {
         if (!TRUSTED_RELEASE_HOSTS.contains(host)) return false
         val p = u.encodedPath
         return when (host) {
-            "github.com" -> p == "/lucaisgrowing/muse-switcher" || p.startsWith("/lucaisgrowing/muse-switcher/")
-            "api.github.com" -> p.startsWith("/repos/lucaisgrowing/muse-switcher/")
+            "github.com" -> p == "/zgyi9023/musemux" || p.startsWith("/zgyi9023/musemux/")
+            "api.github.com" -> p.startsWith("/repos/zgyi9023/musemux/")
             else -> true
         }
     }
@@ -319,7 +319,7 @@ object WebDavSync {
         if (u.scheme != "https") return false
         val host = u.host.lowercase()
         return when (host) {
-            "github.com" -> u.encodedPath.startsWith("/lucaisgrowing/muse-switcher/releases/download/")
+            "github.com" -> u.encodedPath.startsWith("/zgyi9023/musemux/releases/download/")
             "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> true
             else -> false
         }

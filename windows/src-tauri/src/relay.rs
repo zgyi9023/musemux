@@ -172,7 +172,7 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       "id": "format",
       "label": "中继地址格式",
       "ok": false,
-      "detail": "地址格式不正确，请填写如 wss://muse-switcher-relay.xxx.workers.dev"
+      "detail": "地址格式不正确，请填写如 wss://musemux-relay.xxx.workers.dev"
     }));
     return json!({
       "ok": false,
@@ -216,7 +216,7 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
           "ok": true,
           "ms": ms,
           "detail": if supports_header_auth {
-            format!("已检测到 Muse Switcher 中继服务 v{worker_ver}（{ms}ms，支持 Header 鉴权）")
+            format!("已检测到 MuseMux 中继服务 v{worker_ver}（{ms}ms，支持 Header 鉴权）")
           } else {
             format!("已检测到旧版 v1 中继 Worker（{ms}ms，建议执行 npx wrangler deploy 升级至 v2）")
           }
@@ -932,7 +932,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
               &tx,
               &req_id,
               &cfg.room_id,
-              "手机端页面版本过旧（缺少安全时间戳），请下拉刷新或重新打开 museswitcher.org/mobile/ 升级后再试",
+              "手机端页面版本过旧（缺少安全时间戳），请下拉刷新或重新打开手机互联页面升级后再试",
             );
             continue;
           };

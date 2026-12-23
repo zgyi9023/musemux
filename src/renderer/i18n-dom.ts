@@ -204,27 +204,27 @@ const EXACT_PHRASES: Record<string, string> = {
   "正在同步额度与状态…": "Syncing quota & status…",
   "待确认": "Pending",
   "秒切": "Instant",
-  "暂无 Muse 账号。": "No Muse accounts yet.",
-  "点击右上角「添加账号」开始使用。": 'Click "Add Account" in the top-right to get started.',
+  "暂无账号。": "No accounts yet.",
+  "添加后可隔离登录、群聊派活并查看额度。": "Add one for isolated sign-in, group dispatch and quota.",
   "未找到匹配的账号。": "No matching accounts found.",
   "暂无群聊。": "No group chats yet.",
-  "将多个 Muse 账号或外部 Agent 拉入同一群聊协作。":
-    "Bring multiple Muse accounts and external agents into one collaborative group chat.",
+  "新建后可向多个账号派活，原生协议带名会话不串话。":
+    "Create one to dispatch to multiple accounts over named native-protocol sessions.",
   "群聊列表": "Group Chats",
   "可直接呼出 Skill 快捷补全。": "to trigger quick Skill autocomplete.",
-  "在一个桌面里，": "In one desktop app,",
-  "并行驾驭多个 Muse": "Command Multiple Muse Accounts",
-  "告别浏览器反复扫码与 Cookie 串号。为每个 Meta Muse 账号分配独立 WebKit 容器、独立代理与额度探测，同时支持多号群聊与 SKILL.md 扩展。":
-    "No more repeated logins or cookie mix-ups. Every Meta Muse account runs in its own isolated container with dedicated proxy, live quota tracking, multi-account group chat, and SKILL.md support.",
-  "原生容器隔离": "Native Container Isolation",
-  "每个账号独占独立 WKWebsiteDataStore、Cookie、代理与时区，无刷新秒切不串号。":
-    "Dedicated storage, cookies, proxy, and timezone per account for instant switching.",
-  "多号协同群聊": "Multi-Account Group Chat",
-  "将多个 Muse 与外部 API/CLI 拉入同一群聊，支持并行讨论、评审流与按额度智能选号。":
-    "Collaborate across Muse accounts and external API/CLI agents with parallel, review pipeline, and quota-aware routing.",
-  "技能与插件工作流": "Skills & Plugins Workflow",
-  "兼容标准 SKILL.md、页内 /slash 技能补全、工具权限自动审批与对话一键导出。":
-    "SKILL.md library, in-page /slash completion, auto-approve permissions, and Markdown export.",
+  "多个 Muse，": "Multiple Muse accounts,",
+  "一个桌面调度": "One desktop to dispatch them",
+  "每个账号独立容器隔离登录、互不串号；群聊派活走原生协议带名会话，额度看板与记忆备份一处管理。手机绑定后可远程派活、审批确认卡，确认卡不会自动批准。":
+    "Every account signs in inside its own isolated container. Group dispatch uses named native-protocol sessions, with quota and memory backups in one place. Pair a phone to dispatch and approve confirmation cards remotely — never auto-approved.",
+  "多账号隔离": "Account Isolation",
+  "独立 WKWebsiteDataStore、Cookie 与代理，切换不串号，额度一处看清。":
+    "Dedicated storage, cookies and proxy per account — no mix-ups, quota at a glance.",
+  "群聊派活不串话": "Group Dispatch, No Cross-Talk",
+  "原生协议为每个群建带名专属会话；发送结果不明先对账，不盲目重发。":
+    "Each group gets a named native-protocol session; unclear sends reconcile first, never blindly resent.",
+  "记忆备份与远程审批": "Memory Backup & Remote Approval",
+  "账号记忆可加密备份与恢复；绑定手机可远程派活并审批确认卡，决定留痕、绝不自动批准。":
+    "Encrypted memory backup and restore; a paired phone can dispatch and approve cards remotely, with an audit trail and no auto-approval.",
   "快捷键：": "Shortcuts:",
   "⌘1–9 切号": "⌘1–9 Switch",
   "⌘[ / ] 上下号": "⌘[ / ] Prev/Next",
@@ -386,11 +386,11 @@ const EXACT_PHRASES: Record<string, string> = {
     "Ask the group (⌘/Ctrl + Enter to send, @member or @Muse)…",
   "搜索技能名 / slug / 分类…": "Search skills by name / slug / category…",
   "输入自定义口令…": "Enter custom passphrase…",
-  "例如 https://dav.jianguoyun.com/dav/muse-switcher/":
-    "e.g. https://dav.example.com/dav/muse-switcher/",
+  "例如 https://dav.jianguoyun.com/dav/musemux/":
+    "e.g. https://dav.example.com/dav/musemux/",
   "留空表示使用内置 Muse 适配规则…": "Leave blank to use built-in Muse selectors…",
-  "例如：wss://muse-switcher-relay.your-name.workers.dev":
-    "e.g. wss://muse-switcher-relay.your-name.workers.dev",
+  "例如：wss://musemux-relay.your-name.workers.dev":
+    "e.g. wss://musemux-relay.your-name.workers.dev",
   "把终端的报错信息（如 ✘ [ERROR] ...）或部署后打印的网址整段粘贴到这里…":
     "Paste terminal error output or deployed Worker URL here…",
   "例如 Muse 主号 / work@gmail.com": "e.g. Primary Muse / work@gmail.com",

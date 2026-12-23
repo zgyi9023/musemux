@@ -4,6 +4,15 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Remote pairing QR scan; optional hardware, paste/manual fallback exists -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Remote keep-alive foreground service (user opt-in only) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Keep-alive guide: user may exempt MuseMux from battery optimization
+         so approval notifications can arrive while backgrounded. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="false"
@@ -13,7 +22,7 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
-        android:theme="@style/Theme.MuseSwitcher">
+        android:theme="@style/Theme.MuseMux">
 
         <activity
             android:name=".MainActivity"
@@ -25,6 +34,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Remote pairing deep link: musemux://pair?... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="musemux" android:host="pair" />
+            </intent-filter>
         </activity>
 
         <!-- Milestone-A verification entry; non-exported so other apps
@@ -33,7 +49,13 @@
             android:name=".protocol.ProtocolTestActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:theme="@style/Theme.MuseSwitcher" />
+            android:theme="@style/Theme.MuseMux" />
+
+        <!-- Bound-device remote keep-alive; started only on user opt-in -->
+        <service
+            android:name=".data.remote.RemoteKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

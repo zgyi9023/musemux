@@ -401,6 +401,9 @@ extension AppController {
     guard let acc = store.accounts.first(where: { $0.id == job.accountId }) else {
       throw AppError("账号不存在")
     }
+    // Claim the card before the long resume so a second decision
+    // (Mac click vs phone) cannot double-resume the same approval.
+    job.approval = nil
     let cookies = await readCookies(fromAccountId: job.accountId)
     var pendingArgs = ["pending-approvals", "--account-uuid", job.accountId,
                        "--title", job.title, "--approval-id", approval.approvalId]

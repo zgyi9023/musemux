@@ -501,6 +501,25 @@ export interface WebDavConfig {
   filename: string;
 }
 
+export interface BoundRelayDevice {
+  deviceId: string;
+  idPub: string;
+  deviceName: string;
+  platform: string;
+  createdAtMs: number;
+  lastSeenAtMs: number;
+  scope: string;
+  relayTokenHash: string;
+}
+
+export interface RelayPendingPairing {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  sas: string;
+  expiresAtMs: number;
+}
+
 export interface RelayConfig {
   enabled: boolean;
   port: number;
@@ -509,6 +528,10 @@ export interface RelayConfig {
   roomId: string;
   e2eeKey: string;
   mobileBaseUrl: string;
+  devices?: BoundRelayDevice[];
+  allowRemoteApproval?: boolean;
+  pendingRelayRevokes?: string[];
+  pairFailedAttempts?: number;
 }
 
 export interface RelayState {
@@ -521,6 +544,12 @@ export interface RelayState {
   lastClientAtMs: number | null;
   connectedPeers: number;
   error: string | null;
+  androidPairPayload?: string | null;
+  androidManualCode?: string | null;
+  androidPairExpiresAtMs?: number | null;
+  hostDeviceId?: string | null;
+  pendingPairing?: RelayPendingPairing | null;
+  boundOnlineDeviceIds?: string[];
 }
 
 export type RelayVaultStorageMode = "local_folder" | "webdav" | "google_drive";
@@ -728,6 +757,22 @@ export interface MuseStoreFile {
   settings: AppSettings;
 }
 
+export interface ApprovalAuditRecord {
+  id: string;
+  atMs: number;
+  deviceId: string;
+  deviceName: string;
+  kind: string;
+  member: string;
+  group: string;
+  decision: string;
+  decisionLabel: string;
+  summary: string;
+  clientRequestId: string;
+  result: string;
+  resultAtMs?: number | null;
+}
+
 export interface ManagerSnapshot {
   platform: string;
   appVersion: string;
@@ -764,6 +809,7 @@ export interface ManagerSnapshot {
   /** Memory backup version metadata (never ciphertext). */
   memoryBackups?: MemoryBackupMeta[];
   memoryBackupState?: MemoryBackupStateInfo;
+  approvalAudit?: ApprovalAuditRecord[];
 }
 
 /** Memory backup version metadata shown in the UI. */

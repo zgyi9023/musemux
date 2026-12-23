@@ -83,6 +83,13 @@ import org.museswitcher.android.ui.AccountEditorSheet
 import org.museswitcher.android.ui.DirectScreen
 import org.museswitcher.android.ui.GroupScreen
 import org.museswitcher.android.ui.QuotaScreen
+import org.museswitcher.android.ui.KeepAliveGuide
+import org.museswitcher.android.ui.RemoteHomeScreen
+import org.museswitcher.android.ui.RemoteScreen
+import org.museswitcher.android.data.remote.ScannedPairing
+import org.museswitcher.android.data.remote.RemoteController
+import org.museswitcher.android.data.remote.RemoteKeepAliveService
+import org.museswitcher.android.data.remote.RemotePairing
 import org.museswitcher.android.ui.AppLang
 import org.museswitcher.android.ui.MainScreen
 import org.museswitcher.android.ui.MemoryBackupScreen
@@ -127,6 +134,14 @@ class MainActivity : ComponentActivity() {
     private var showGroups by mutableStateOf(false)
     private var showDirect by mutableStateOf(false)
     private var showQuota by mutableStateOf(false)
+    private var showRemote by mutableStateOf(false)
+    // 1.12.0: remote-host mode is the default home (original Switcher
+    // shell, Mac data over the relay). Local container mode is an
+    // explicit secondary entry and never mixes with remote data.
+    private var localMode by mutableStateOf(false)
+    private var focusApprovals by mutableStateOf(false)
+    private var showKeepAliveGuide by mutableStateOf(false)
+    private lateinit var remoteController: RemoteController
     private var showMemoryBackup by mutableStateOf(false)
     private lateinit var memoryBackupRunner: MemoryBackupRunner
     // Memory-backup passphrase: same as the sync passphrase, memory-only.
@@ -370,6 +385,43 @@ class MainActivity : ComponentActivity() {
             filesDir = filesDir,
         )
         runCatching { memoryBackupRunner.reconcilePendingOnLaunch() }
+        // Bound-device remote control (docs/remote-relay.md): session
+        // controller lives with the activity; pairing/queue/history share
+        // the atomic app-state file via the same synchronized persist path.
+        remoteController = RemoteController(
+            appContext = applicationContext,
+            readState = { appState },
+            updateState = { transform ->
+                synchronized(stateLock) {
+                    val next = transform(appState)
+                    appState = next
+                    store.save(next)
+                }
+            },
+            onConfirmationsPending = { cards -> notifyRemoteConfirmations(cards) },
+            onConfirmationsResolved = { ids ->
+                ids.forEach {
+                    MuseNotificationHelper.cancelRemoteConfirmation(applicationContext, it)
+                }
+            },
+        )
+        handleRemoteIntent(intent)
+        // Keep-alive guide: once per process, only when something that
+        // blocks approval alerts is unset and the user has not chosen
+        // 不再提醒 / recently skipped. Never forced, never repeated.
+        run {
+            val status = KeepAliveGuide.check(this, appState.remoteKeepAlive)
+            val incomplete = status.incomplete(paired = appState.remotePairing != null)
+            // Only after pairing: before that the welcome/pairing page
+            // must be the first thing seen (approval alerts need a Mac).
+            if (appState.remotePairing != null &&
+                incomplete.isNotEmpty() && !appState.keepAliveGuideDismissed &&
+                System.currentTimeMillis() > appState.keepAliveGuideSnoozedUntilMs &&
+                !showRemote
+            ) {
+                showKeepAliveGuide = true
+            }
+        }
         // Memory-backup scheduler: foreground only, ticks every minute;
         // the first tick shortly after launch is the catch-up run for
         // overdue accounts. Needs the passphrase armed in memory.
@@ -435,6 +487,10 @@ class MainActivity : ComponentActivity() {
                         showQuota = false
                         return
                     }
+                    if (showRemote) {
+                        showRemote = false
+                        return
+                    }
                     if (showMemoryBackup) {
                         showMemoryBackup = false
                         return
@@ -443,7 +499,11 @@ class MainActivity : ComponentActivity() {
                         showSettings = false
                         return
                     }
-                    if (webViewPool.goBackActive()) return
+                    if (localMode) {
+                        if (webViewPool.goBackActive()) return
+                        localMode = false
+                        return
+                    }
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
                 }
@@ -461,6 +521,83 @@ class MainActivity : ComponentActivity() {
                     val msg = toastMessage ?: return@LaunchedEffect
                     toastMessage = null
                     snackbarHostState.showSnackbar(msg)
+                }
+
+                if (showKeepAliveGuide) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = {
+                            showKeepAliveGuide = false
+                            persist(
+                                appState.copy(
+                                    keepAliveGuideSnoozedUntilMs =
+                                        System.currentTimeMillis() + 7L * 24 * 3600 * 1000,
+                                ),
+                            )
+                        },
+                        title = {
+                            androidx.compose.material3.Text(
+                                AppLang.bi(english, "保活与审批通知未设置完", "Keep-alive not fully set up"),
+                            )
+                        },
+                        text = {
+                            androidx.compose.material3.Text(
+                                AppLang.bi(
+                                    english,
+                                    "待审批确认卡靠长连接推送到手机弹通知，不接第三方推送。" +
+                                        "通知权限、忽略电池优化、后台保活（绑定 Mac 后）未设置时，" +
+                                        "App 在后台被杀可能收不到审批通知，打开 App 会补拉列表。" +
+                                        "保活默认关、开启会增加耗电，由你决定。",
+                                    "Approval alerts arrive over the long connection (no third-party push). " +
+                                        "Without notification permission, battery exemption and keep-alive, " +
+                                        "alerts may not arrive while the app is killed; opening it re-pulls the list.",
+                                ),
+                            )
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    showKeepAliveGuide = false
+                                    showRemote = true
+                                },
+                            ) {
+                                androidx.compose.material3.Text(
+                                    AppLang.bi(english, "查看保活设置", "View settings"),
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.foundation.layout.Row {
+                                androidx.compose.material3.TextButton(
+                                    onClick = {
+                                        showKeepAliveGuide = false
+                                        persist(
+                                            appState.copy(keepAliveGuideDismissed = true),
+                                        )
+                                    },
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        AppLang.bi(english, "不再提醒", "Don't remind"),
+                                    )
+                                }
+                                androidx.compose.material3.TextButton(
+                                    onClick = {
+                                        showKeepAliveGuide = false
+                                        persist(
+                                            appState.copy(
+                                                keepAliveGuideSnoozedUntilMs =
+                                                    System.currentTimeMillis() +
+                                                        7L * 24 * 3600 * 1000,
+                                            ),
+                                        )
+                                    },
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        AppLang.bi(english, "跳过", "Skip"),
+                                    )
+                                }
+                            }
+                        },
+                    )
                 }
 
                 if (showGroups) {
@@ -614,6 +751,32 @@ class MainActivity : ComponentActivity() {
                             selectAccount(acc)
                         },
                     )
+                } else if (showRemote) {
+                    RemoteScreen(
+                        snackbarHostState = snackbarHostState,
+                        controller = remoteController,
+                        pairing = appState.remotePairing,
+                        dispatches = appState.remoteDispatches,
+                        queuedCount = appState.remoteQueue.size,
+                        keepAlive = appState.remoteKeepAlive,
+                        guideDismissed = appState.keepAliveGuideDismissed,
+                        notificationsEnabled = appState.settings.notificationsEnabled,
+                        focusApprovals = focusApprovals,
+                        isEn = english,
+                        onBack = { showRemote = false; focusApprovals = false },
+                        onShowMessage = { showMessage(it) },
+                        onGuideDismissedChange = { dismissed ->
+                            persist(
+                                appState.copy(
+                                    keepAliveGuideDismissed = dismissed,
+                                    keepAliveGuideSnoozedUntilMs = 0L,
+                                ),
+                            )
+                        },
+                        onOpenNotificationSettings = {
+                            KeepAliveGuide.openNotificationSettings(this@MainActivity)
+                        },
+                    )
                 } else if (showMemoryBackup) {
                     MemoryBackupScreen(
                         snackbarHostState = snackbarHostState,
@@ -696,7 +859,7 @@ class MainActivity : ComponentActivity() {
                         onExportSyncPackage = { pass ->
                             pendingSyncPackagePassphrase = pass
                             exportSyncPackageLauncher.launch(
-                                "muse-switcher-sync-${System.currentTimeMillis() / 1000}.musesync"
+                                "musemux-sync-${System.currentTimeMillis() / 1000}.musesync"
                             )
                         },
                         onImportSyncPackage = { pass ->
@@ -705,11 +868,37 @@ class MainActivity : ComponentActivity() {
                         },
                         onPickImportBackup = { importBackupLauncher.launch(arrayOf("*/*")) },
                         onPickExportBackup = {
-                            exportBackupLauncher.launch("muse-switcher-android-${System.currentTimeMillis() / 1000}.musebackup")
+                            exportBackupLauncher.launch("musemux-android-${System.currentTimeMillis() / 1000}.musebackup")
                         },
                         onCheckUpdate = { runCheckUpdate(silent = false) },
                         onInstallUpdate = { info -> runInstallUpdate(info) },
                         onOpenUrl = { url -> openExternalTrustedUrl(url) },
+                        onOpenKeepAliveGuide = {
+                            // Reopen the guide from settings: clear dismissal
+                            // and jump to the remote page guide card.
+                            persist(
+                                appState.copy(
+                                    keepAliveGuideDismissed = false,
+                                    keepAliveGuideSnoozedUntilMs = 0L,
+                                ),
+                            )
+                            showSettings = false
+                            showRemote = true
+                        },
+                    )
+                } else if (!localMode) {
+                    RemoteHomeScreen(
+                        snackbarHostState = snackbarHostState,
+                        controller = remoteController,
+                        pairing = appState.remotePairing,
+                        isEn = english,
+                        onOpenRemoteSettings = { focus ->
+                            focusApprovals = focus
+                            showRemote = true
+                        },
+                        onOpenSettings = { showSettings = true },
+                        onOpenLocalMode = { localMode = true },
+                        onShowMessage = { showMessage(it) },
                     )
                 } else {
                     MainScreen(
@@ -777,6 +966,10 @@ class MainActivity : ComponentActivity() {
                         onOpenMemoryBackup = {
                             scope.launch { drawerState.close() }
                             showMemoryBackup = true
+                        },
+                        onOpenRemote = {
+                            scope.launch { drawerState.close() }
+                            localMode = false
                         },
                     )
                 }
@@ -940,6 +1133,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         isAppForeground = true
+        if (::remoteController.isInitialized) {
+            // Remote-host home is the default screen: connect on
+            // foreground whenever paired (no-op when unpaired).
+            remoteController.ensureConnected()
+        }
     }
 
     override fun onResume() {
@@ -977,11 +1175,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         isAppForeground = false
+        if (::remoteController.isInitialized) {
+            remoteController.onAppBackground()
+        }
         super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (handleRemoteIntent(intent)) return
         val targetId = intent.getStringExtra(MuseNotificationHelper.EXTRA_ACCOUNT_ID) ?: return
         val acc = appState.accounts.firstOrNull { it.id == targetId } ?: return
         showSettings = false
@@ -991,6 +1193,63 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         webViewPool.destroyAll()
         super.onDestroy()
+    }
+
+    /**
+     * Remote entry points: musemux://pair deep link and the keep-alive
+     * notification. Returns true when the intent was consumed here.
+     */
+    private fun handleRemoteIntent(intent: Intent?): Boolean {
+        if (intent == null || !::remoteController.isInitialized) return false
+        val data = intent.data
+        if (data != null && ((data.scheme == "musemux" && data.host == "pair") ||
+                data.toString().contains("pair="))
+        ) {
+            localMode = false
+            showRemote = false
+            when (val result = RemotePairing.parseScannedPairing(data.toString())) {
+                is ScannedPairing.Relay -> remoteController.startPairing(result.payload)
+                is ScannedPairing.Lan -> {
+                    showMessage("已识别局域网配对链接，正在直连 ${result.payload.hostUrl} …")
+                    remoteController.startLanPairing(result.payload)
+                }
+                is ScannedPairing.Error -> showMessage(result.message)
+            }
+            return true
+        }
+        if (intent.getBooleanExtra(RemoteKeepAliveService.EXTRA_OPEN_REMOTE, false)) {
+            localMode = false
+            showRemote = true
+            focusApprovals = intent.getBooleanExtra(
+                RemoteKeepAliveService.EXTRA_OPEN_APPROVALS, false,
+            )
+            remoteController.ensureConnected()
+            // Re-pull pending cards right away (notification tap path).
+            lifecycleScope.launch { remoteController.refreshConfirmations() }
+            return true
+        }
+        return false
+    }
+
+    /**
+     * New confirmation cards: post a system notification per card
+     * (capped), unless the user is already looking at the remote page.
+     * Tapping opens the approval list. If the app was killed with
+     * keep-alive off this never runs — opening the app re-pulls.
+     */
+    private fun notifyRemoteConfirmations(
+        cards: List<org.museswitcher.android.data.remote.RemoteConfirmation>,
+    ) {
+        if (!appState.settings.notificationsEnabled) return
+        if (isAppForeground && (showRemote || !localMode)) return
+        if (!MuseNotificationHelper.hasNotificationPermission(this)) return
+        cards.take(3).forEach { card ->
+            MuseNotificationHelper.notifyRemoteConfirmation(
+                context = applicationContext,
+                card = card,
+                isEn = isEn(),
+            )
+        }
     }
 
     private fun handleAccountStatusUpdate(accId: String, authState: String, botState: String) {

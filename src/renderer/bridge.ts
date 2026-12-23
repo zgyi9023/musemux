@@ -340,6 +340,7 @@ export interface MuseDesktopApi {
     port?: number;
     relayUrl?: string;
     mobileBaseUrl?: string;
+    allowRemoteApproval?: boolean;
   }) => Promise<ManagerSnapshot>;
   testRelayEndpoint: (relayUrl: string) => Promise<{
     ok: boolean;
@@ -349,6 +350,11 @@ export interface MuseDesktopApi {
     steps: Array<{ id: string; label: string; ok: boolean; detail: string; ms?: number }>;
   }>;
   resetRelaySecrets: () => Promise<ManagerSnapshot>;
+  startRelayPairing: () => Promise<ManagerSnapshot>;
+  cancelRelayPairing: () => Promise<ManagerSnapshot>;
+  confirmRelayPairing: () => Promise<ManagerSnapshot>;
+  rejectRelayPairing: () => Promise<ManagerSnapshot>;
+  revokeRelayDevice: (deviceId: string) => Promise<ManagerSnapshot>;
 
   saveRelayVaultConfig: (config: RelayVaultConfig) => Promise<ManagerSnapshot>;
   pickRelayVaultFolder: () => Promise<{ path: string | null }>;
@@ -568,6 +574,11 @@ export function createNativeMuseApi(): MuseDesktopApi {
     updateRelayConfig: (patch) => invoke("updateRelayConfig", patch),
     testRelayEndpoint: (relayUrl) => invoke("testRelayEndpoint", relayUrl),
     resetRelaySecrets: () => invoke("resetRelaySecrets"),
+    startRelayPairing: () => invoke("startRelayPairing"),
+    cancelRelayPairing: () => invoke("cancelRelayPairing"),
+    confirmRelayPairing: () => invoke("confirmRelayPairing"),
+    rejectRelayPairing: () => invoke("rejectRelayPairing"),
+    revokeRelayDevice: (deviceId) => invoke("revokeRelayDevice", deviceId),
 
     saveRelayVaultConfig: (config) => invoke("saveRelayVaultConfig", config),
     pickRelayVaultFolder: () => invoke("pickRelayVaultFolder"),

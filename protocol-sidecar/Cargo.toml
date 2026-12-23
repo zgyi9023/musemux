@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Muse Switcher protocol sidecar: group dispatch via extracted ldjx7 protocol layer (Apache-2.0)"
+description = "MuseMux protocol sidecar: group dispatch via extracted ldjx7 protocol layer (Apache-2.0)"
 
 # Dependency versions mirror upstream ldjx7/multi-agent-account-manager
 # src-tauri/Cargo.toml (v0.9.10) for the two extracted protocol files.

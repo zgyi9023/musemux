@@ -438,7 +438,7 @@ fn default_relay_key() -> String {
   generate_relay_e2ee_key()
 }
 fn default_mobile_base_url() -> String {
-  "https://museswitcher.org/mobile/".to_string()
+  String::new() // no upstream PWA default; user configures their own
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1274,7 +1274,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       name: "Muse 自动授权确认守护".into(),
       version: "1.0.0".into(),
       description: "监听 Muse 工具/网页操作授权弹窗，自动点击「单次允许」；遇到删除、支付、登出等高危操作自动跳过。".into(),
-      author: "Muse Switcher".into(),
+      author: "MuseMux".into(),
       builtin: true,
       enabled: false,
       category: "automation".into(),
@@ -1290,7 +1290,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       name: "页内 Skill 快捷指令 (/slash)".into(),
       version: "1.0.0".into(),
       description: "在 Muse 对话框中输入 / 触发全局 Skill 与插件快捷指令补全，一键展开技能模板，并支持顶栏快捷注入。".into(),
-      author: "Muse Switcher".into(),
+      author: "MuseMux".into(),
       builtin: true,
       enabled: true,
       category: "prompt".into(),
@@ -1319,7 +1319,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       name: "Muse 对话导出 Markdown".into(),
       version: "1.0.0".into(),
       description: "一键提取当前 Muse 会话的完整消息记录，导出为结构化 Markdown 文件。".into(),
-      author: "Muse Switcher".into(),
+      author: "MuseMux".into(),
       builtin: true,
       enabled: true,
       category: "automation".into(),
@@ -1335,7 +1335,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       name: "Muse 页面布局与样式增强".into(),
       version: "1.0.0".into(),
       description: "向 Muse 页面安全注入自定义 CSS（如宽屏对话、紧凑排版、隐藏冗余横幅等）。".into(),
-      author: "Muse Switcher".into(),
+      author: "MuseMux".into(),
       builtin: true,
       enabled: false,
       category: "ui".into(),
@@ -1351,7 +1351,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       name: "后台保活与额度自动巡检".into(),
       version: "1.0.0".into(),
       description: "定时检测已登录 Muse 账号的会话有效性与订阅/额外额度，支持后台预热秒切与可选同代理隔离。".into(),
-      author: "Muse Switcher".into(),
+      author: "MuseMux".into(),
       builtin: true,
       enabled: true,
       category: "automation".into(),

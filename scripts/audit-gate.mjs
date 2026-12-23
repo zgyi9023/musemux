@@ -118,7 +118,7 @@ assert(sharedCrypto.includes("1_000_000") && sharedCrypto.includes("Number.isInt
 
 // 6. Relay worker syntax & protocol invariants
 const workerJs = read("relay-worker/src/worker.js");
-assert(workerJs.includes("version: 2") && workerJs.includes("authHeader: true"), "relay-worker: advertises v2 authHeader capability on /health");
+assert(workerJs.includes("version: 3") && workerJs.includes("authHeader: true") && workerJs.includes("deviceBinding: true"), "relay-worker: advertises v3 authHeader + deviceBinding capability on /health");
 assert(workerJs.includes('"Sec-WebSocket-Protocol": selectedProto'), "relay-worker: echoes Sec-WebSocket-Protocol on 101");
 assert(workerJs.includes("MAX_CLIENTS_PER_ROOM"), "relay-worker: enforces client connection cap");
 assert(workerJs.includes("message.byteLength"), "relay-worker: checks binary size before TextDecoder");
@@ -149,6 +149,17 @@ assert(macProxy.includes("addingReportingOverflow") && macProxy.includes("isAllo
 const macRelay = read("macos/Sources/RelayService.swift");
 assert(macRelay.includes("Bearer \\(hostToken)") && macRelay.includes("probeRelayWorkerSupportsHeaderAuth"), "macOS RelayService: prefers Bearer header auth with explicit v1 Worker version probe");
 assert(macRelay.includes("seenE2eeReplayKeys") && macRelay.includes("maxRelayBodyBytes"), "macOS RelayService: E2EE replay guard & body cap present");
+const macBound = read("macos/Sources/RemoteBoundDevice.swift");
+assert(
+  macRelay.includes("handlePairFrameLocked") && macRelay.includes("handleE2ee2FrameLocked") &&
+    macRelay.includes("relay-control") && macBound.includes("verifyTestVector"),
+  "macOS bound-device: pair/e2ee2 handlers, relay-control and crypto test vector present"
+);
+assert(
+  macApp.includes("boundRelayMethods") && macApp.includes("method_not_allowed") &&
+    macApp.includes("stripLocalPaths"),
+  "macOS bound-device: dispatch whitelist, method_not_allowed and localPath stripping present"
+);
 const macUpdater = read("macos/Sources/Updater.swift");
 assert(macUpdater.includes("/zgyi9023/musemux/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
 
@@ -167,7 +178,7 @@ assert(winProxy.includes("is_allowed_loopback_host") && winProxy.includes("MAX_P
 const winProxyRelay = read("windows/src-tauri/src/proxy_relay.rs");
 assert(winProxyRelay.includes("is_http_connect_200") && winProxyRelay.includes("impl Drop for ProxyRelay"), "Windows proxy_relay.rs: strict CONNECT status & Drop cleanup present");
 const winUpdater = read("windows/src-tauri/src/updater.rs");
-assert(winUpdater.includes("/lucaisgrowing/muse-switcher/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
+assert(winUpdater.includes("/zgyi9023/musemux/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
 const winGroup = read("windows/src-tauri/src/group_engine.rs");
 assert(winGroup.includes("kill_on_drop(true)") && winGroup.includes("parsed.set_host("), "Windows group_engine.rs: CLI kill_on_drop & trailing-dot DNS pin normalization present");
 const winScripts = read("windows/src-tauri/src/muse_scripts.rs");

@@ -71,7 +71,7 @@ jobs:
             echo "APK not found!"
             exit 1
           fi
-          OUT="dist-android/Muse-Switcher-${{ steps.ver.outputs.version_name }}-Android.apk"
+          OUT="dist-android/MuseMux-${{ steps.ver.outputs.version_name }}-Android.apk"
           cp "$APK" "$OUT"
           (cd dist-android && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
           ls -lh dist-android/
@@ -80,7 +80,7 @@ jobs:
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: muse-switcher-android-apk
+          name: musemux-android-apk
           path: dist-android/*
           if-no-files-found: error
 

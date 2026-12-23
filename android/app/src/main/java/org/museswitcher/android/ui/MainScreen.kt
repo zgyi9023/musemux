@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
@@ -61,6 +62,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -116,6 +118,7 @@ fun MainScreen(
     onOpenDirect: () -> Unit = {},
     onOpenQuota: () -> Unit = {},
     onOpenMemoryBackup: () -> Unit = {},
+    onOpenRemote: () -> Unit = {},
 ) {
     val sortedAccounts = accounts.sortedWith(
         compareByDescending<AccountRecord> { it.pinned }.thenBy { it.createdAtMs }
@@ -145,14 +148,14 @@ fun MainScreen(
                     ) {
                         Column {
                             Text(
-                                text = "Muse Switcher",
+                                text = "MuseMux",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
                                 text = AppLang.bi(
                                     isEn,
-                                    "${accounts.size} 个独立容器账号",
+                                    "${accounts.size} 个隔离账号",
                                     "${accounts.size} isolated containers",
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
@@ -230,6 +233,13 @@ fun MainScreen(
                     }
 
                     Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenRemote, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(AppLang.bi(isEn, "返回远程主机模式（Mac 账号）", "Back to remote host (Mac accounts)"))
+                    }
+
+                    Spacer(Modifier.height(8.dp))
                     OutlinedButton(onClick = onOpenMemoryBackup, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
@@ -297,10 +307,10 @@ fun MainScreen(
                             ) {
                                 Image(
                                     painter = painterResource(id = R.mipmap.ic_launcher_foreground),
-                                    contentDescription = "Muse Switcher",
+                                    contentDescription = "MuseMux",
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .graphicsLayer(scaleX = 1.55f, scaleY = 1.55f),
+                                        .graphicsLayer(scaleX = 1.0f, scaleY = 1.0f),
                                 )
                             }
                             Spacer(Modifier.width(7.dp))
@@ -311,7 +321,7 @@ fun MainScreen(
                                     .clickable { onOpenDrawer() },
                             ) {
                                 Text(
-                                    text = "Muse Switcher",
+                                    text = "MuseMux",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -597,6 +607,7 @@ fun MainScreen(
                         isEn = isEn,
                         onAddAccount = onAddAccount,
                         onImportBackup = onQuickImportBackup,
+                        onOpenRemote = onOpenRemote,
                     )
                 } else {
                     AndroidView(
@@ -739,6 +750,7 @@ private fun EmptyAccountsView(
     isEn: Boolean,
     onAddAccount: () -> Unit,
     onImportBackup: () -> Unit,
+    onOpenRemote: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -748,7 +760,7 @@ private fun EmptyAccountsView(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "Muse Switcher for Android",
+            text = "MuseMux for Android",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
         )
@@ -756,10 +768,23 @@ private fun EmptyAccountsView(
         Text(
             text = AppLang.bi(
                 isEn,
-                "每个账号独立系统级 WebView 容器，零串号秒切；也可直接导入电脑端导出的 .musebackup 加密备份，5 秒迁移全部账号。",
-                "OS-level isolated WebView container per Muse account. Import an encrypted .musebackup from macOS/Windows to migrate all sessions in seconds.",
+                "这是本机登录模式：多个 Muse 账号在本机隔离登录、互不串号，数据只存手机。" +
+                    "想直接用 Mac 上的账号（不用逐个登录），返回远程主机模式绑定 Mac 即可。",
+                "This is local login mode: accounts sign in isolated on this phone and data stays here. " +
+                    "To use the Mac's accounts directly (no per-account login), go back to remote-host mode and pair your Mac.",
             ),
             style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = AppLang.bi(
+                isEn,
+                "已有桌面端账号？导入 .musebackup 加密备份即可迁移，导入时需输入备份口令，登录态只存本机。",
+                "Already set up on desktop? Import an encrypted .musebackup to migrate — " +
+                    "your backup passphrase is required and sessions stay on this device.",
+            ),
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(20.dp))
@@ -773,6 +798,12 @@ private fun EmptyAccountsView(
             Icon(Icons.Default.CloudDownload, contentDescription = null)
             Spacer(Modifier.width(6.dp))
             Text(AppLang.bi(isEn, "导入桌面端 .musebackup 加密备份", "Import Desktop .musebackup"))
+        }
+        Spacer(Modifier.height(10.dp))
+        TextButton(onClick = onOpenRemote, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(AppLang.bi(isEn, "返回远程主机模式（绑定 Mac，用电脑上的账号）", "Back to remote host (pair Mac)"))
         }
     }
 }

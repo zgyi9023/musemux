@@ -72,7 +72,7 @@ object MemoryBackupEngine {
      * are part of the fixed template (Mac parity).
      */
     fun backupPrompt(): String = """
-【Muse Switcher 记忆备份】请只读地读取你自己的记忆文件，把内容按下面固定格式完整输出，不要改写、不要摘要、不要解释、不要写任何文件。
+【MuseMux 记忆备份】请只读地读取你自己的记忆文件，把内容按下面固定格式完整输出，不要改写、不要摘要、不要解释、不要写任何文件。
 
 读取来源（逐段对应）：
 - MEMORY：~/MEMORY.md
@@ -141,14 +141,14 @@ ${MemorySnapshot.START_MARKER}
             val n = i + 1
             if (n < total) {
                 """
-【Muse Switcher 记忆恢复 $n/$total】下面是一份记忆快照的第 $n 片（共 $total 片）。先不要写文件，只回复「已收到 $n/$total」，等全部收齐后我会让你写入。
+【MuseMux 记忆恢复 $n/$total】下面是一份记忆快照的第 $n 片（共 $total 片）。先不要写文件，只回复「已收到 $n/$total」，等全部收齐后我会让你写入。
 -----快照分片开始-----
 $chunk
 -----快照分片结束-----
 """.trimIndent()
             } else {
                 """
-【Muse Switcher 记忆恢复 $n/$total】下面是记忆快照的最后一片。收齐后请把完整快照按段写入你的记忆文件：
+【MuseMux 记忆恢复 $n/$total】下面是记忆快照的最后一片。收齐后请把完整快照按段写入你的记忆文件：
 $SECTION_TARGETS
 $modeRule
 不要把快照里的 ${MemorySnapshot.REDACTED} 写成真实凭据（它本来就不是）。写入完成后只回复一行 <<<RESTORE-DONE>>> 加一句简短说明写了哪些段。

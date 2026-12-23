@@ -2277,7 +2277,7 @@ impl AppManager {
           if let Some(m) = arg0.get("mobileBaseUrl").and_then(|v| v.as_str()) {
             let trimmed = m.trim();
             st.store.settings.relay.mobile_base_url = if trimmed.is_empty() {
-              "https://museswitcher.org/mobile/".into()
+              "".into()
             } else {
               trimmed.to_string()
             };
@@ -3614,7 +3614,7 @@ impl AppManager {
         let payload = self.build_backup_payload(app).await;
         let env = encrypt_backup_payload(&payload, pass)?;
         if let Some(path) = rfd::FileDialog::new()
-          .set_file_name("muse-switcher-backup.musebackup")
+          .set_file_name("musemux-backup.musebackup")
           .save_file()
         {
           fs::write(&path, serde_json::to_string_pretty(&env).unwrap()).map_err(|e| e.to_string())?;

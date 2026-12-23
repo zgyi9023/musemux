@@ -1,4 +1,4 @@
-// Muse Switcher protocol sidecar (PoC steps 2-4, integrated step 5).
+// MuseMux protocol sidecar (PoC steps 2-4, integrated step 5).
 //
 // Interface (no cookie ever via argv/env/disk/log):
 //   stdin : JSON envelope {"cookies":[{name,value,domain,path},...],
