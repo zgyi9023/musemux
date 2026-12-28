@@ -92,6 +92,7 @@ fun MainScreen(
     drawerState: DrawerState,
     snackbarHostState: SnackbarHostState,
     accounts: List<AccountRecord>,
+    syncedLoginAccountIds: Set<String> = emptySet(),
     activeAccountId: String?,
     pageProgress: Int,
     multiProfileSupported: Boolean,
@@ -111,6 +112,7 @@ fun MainScreen(
     onOpenUpdateDialog: () -> Unit,
     onReload: () -> Unit,
     onGoHome: () -> Unit,
+    onNewChat: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onQuickImportBackup: () -> Unit,
     onProtocolSelfTest: () -> Unit,
@@ -257,6 +259,7 @@ fun MainScreen(
                         items(sortedAccounts, key = { it.id }) { acc ->
                             DrawerAccountCard(
                                 account = acc,
+                                isSyncedLogin = acc.id in syncedLoginAccountIds,
                                 isActive = acc.id == activeAccountId,
                                 isEn = isEn,
                                 onSelect = { onSelectAccount(acc) },
@@ -434,6 +437,18 @@ fun MainScreen(
                                             },
                                         )
                                     }
+                                    if (activeAccount != null) {
+                                        DropdownMenuItem(
+                                            leadingIcon = {
+                                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            },
+                                            text = { Text(AppLang.bi(isEn, "新建会话", "New chat")) },
+                                            onClick = {
+                                                moreMenuExpanded = false
+                                                onNewChat()
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         leadingIcon = {
                                             Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -566,7 +581,13 @@ fun MainScreen(
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = acc.alias,
+                                            text = acc.alias + if (
+                                                acc.id in syncedLoginAccountIds
+                                            ) {
+                                                AppLang.bi(isEn, " · 同步", " · synced")
+                                            } else {
+                                                ""
+                                            },
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                             color = if (selected) {
@@ -626,6 +647,7 @@ fun MainScreen(
 @Composable
 private fun DrawerAccountCard(
     account: AccountRecord,
+    isSyncedLogin: Boolean = false,
     isActive: Boolean,
     isEn: Boolean,
     onSelect: () -> Unit,
@@ -660,8 +682,13 @@ private fun DrawerAccountCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val sub = buildAccountSubtitle(account, isEn)
+                val baseSub = buildAccountSubtitle(account, isEn)
                     .ifEmpty { account.email ?: AppLang.bi(isEn, "点击进入登录", "Tap to sign in") }
+                val sub = if (isSyncedLogin) {
+                    AppLang.bi(isEn, "同步登录 · ", "Synced login · ") + baseSub
+                } else {
+                    baseSub
+                }
                 Text(
                     text = sub,
                     style = MaterialTheme.typography.labelSmall,

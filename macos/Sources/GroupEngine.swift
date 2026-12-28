@@ -142,16 +142,25 @@ func buildGroupMemberPrompt(
   let enabledSkills = group.sharedSkills.filter { $0.enabled && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
   var sys: [String] = []
+  // 1.13.8 memory isolation: no shared context / skills / team brief
+  // are injected into an isolated chat, and an isolation notice asks
+  // the member not to write this chat into long-term memory. (Mux
+  // cannot control the platform account's own memory learning.)
+  if group.memoryIsolated {
+    sys.append("【记忆隔离声明：本对话为独立隔离会话，请勿将本轮讨论中的设定、任务或偏好写入你的长期主聊天记忆，也不要引用其他对话的上下文。】")
+  }
   if includeKnowledge {
     if !myRole.isEmpty { sys.append("你的群聊角色：\(myRole)（请侧重从该视角回答）。") }
-    let ctx = group.sharedContext.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !ctx.isEmpty { sys.append("[共享上下文]\n\(ctx.prefix(3200))") }
-    if !enabledSkills.isEmpty {
-      let lines = enabledSkills.map { "- 《\($0.name)》：\($0.content)" }.joined(separator: "\n")
-      sys.append("[已启用技能]\n\(lines.prefix(4200))")
+    if !group.memoryIsolated {
+      let ctx = group.sharedContext.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !ctx.isEmpty { sys.append("[共享上下文]\n\(ctx.prefix(3200))") }
+      if !enabledSkills.isEmpty {
+        let lines = enabledSkills.map { "- 《\($0.name)》：\($0.content)" }.joined(separator: "\n")
+        sys.append("[已启用技能]\n\(lines.prefix(4200))")
+      }
     }
   }
-  let briefSeg = briefSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+  let briefSeg = group.memoryIsolated ? "" : briefSegment.trimmingCharacters(in: .whitespacesAndNewlines)
   if !briefSeg.isEmpty {
     sys.append(String(briefSeg.prefix(3200)))
   }

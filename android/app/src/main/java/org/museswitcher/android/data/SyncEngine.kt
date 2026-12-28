@@ -138,9 +138,36 @@ object SyncEngine {
         ) as JsonObject
         val filtered = el.filterKeys { k ->
             !(k == "briefAcks" && gp.briefAcks.isEmpty()) &&
-                !(k == "memberModels" && gp.memberModels.isEmpty())
+                !(k == "memberModels" && gp.memberModels.isEmpty()) &&
+                !(k == "memoryIsolated" && !gp.memoryIsolated)
         }
         return canonicalJson(JsonObject(filtered).toString())
+    }
+
+    private fun directPayloadJson(dp: SyncDirectChatPayload): String {
+        val el = MuseJson.parseToJsonElement(
+            MuseJson.encodeToString(SyncDirectChatPayload.serializer(), dp),
+        ) as JsonObject
+        val filtered = el.filterKeys { k ->
+            !(k == "memoryIsolated" && !dp.memoryIsolated)
+        }
+        return canonicalJson(JsonObject(filtered).toString())
+    }
+
+    /** Frozen record prefixes for local-only chats (1.13.8). */
+    fun frozenRecordPrefixes(state: PersistedAppState): List<String> {
+        val out = mutableListOf<String>()
+        for (g in state.groupChats) {
+            if (!g.syncToOtherDevices && !g.remoteCopyDeletePending) {
+                out += "group:${g.id}"; out += "message:${g.id}:"
+            }
+        }
+        for (c in state.directChats) {
+            if (!c.syncToOtherDevices && !c.remoteCopyDeletePending) {
+                out += "directChat:${c.id}"; out += "directMessage:${c.id}:"
+            }
+        }
+        return out
     }
 
     /** recordId -> (kind, payloadJson). Artifact bodies only when opted in. */
@@ -221,7 +248,7 @@ object SyncEngine {
                 artifacts = arts, model = m.model,
             )
         }
-        for (g in state.groupChats) {
+        for (g in state.groupChats.filter { it.syncToOtherDevices }) {
             val gp = SyncGroupPayload(
                 id = g.id, name = g.name, members = g.members, createdAtMs = g.createdAtMs,
                 sharedContext = g.sharedContext, sharedSkills = g.sharedSkills,
@@ -229,6 +256,7 @@ object SyncEngine {
                 maxRelayHops = g.maxRelayHops, threadBindings = g.threadBindings,
                 protocolSessions = g.protocolSessions, protocolTopicEpoch = g.protocolTopicEpoch,
                 brief = g.brief, briefAcks = g.briefAcks, memberModels = g.memberModels,
+                memoryIsolated = g.memoryIsolated,
             )
             out["group:${g.id}"] = "group" to groupPayloadJson(gp)
             for (m in g.messages) {
@@ -239,15 +267,13 @@ object SyncEngine {
                 )
             }
         }
-        for (chat in state.directChats) {
+        for (chat in state.directChats.filter { it.syncToOtherDevices }) {
             val dp = SyncDirectChatPayload(
                 id = chat.id, member = chat.member, title = chat.title,
                 createdAtMs = chat.createdAtMs, updatedAtMs = chat.updatedAtMs,
-                model = chat.model,
+                model = chat.model, memoryIsolated = chat.memoryIsolated,
             )
-            out["directChat:${chat.id}"] = "directChat" to canonicalJson(
-                MuseJson.encodeToString(SyncDirectChatPayload.serializer(), dp),
-            )
+            out["directChat:${chat.id}"] = "directChat" to directPayloadJson(dp)
             for (m in chat.messages) {
                 out["directMessage:${chat.id}:${m.id}"] = "directMessage" to canonicalJson(
                     MuseJson.encodeToString(
@@ -302,6 +328,7 @@ object SyncEngine {
         payloads: Map<String, Pair<String, String>>,
         sync: SyncState,
         nowMs: Long,
+        frozenPrefixes: List<String> = emptyList(),
     ): Pair<List<SyncRecord>, SyncState> {
         var seq = sync.seq
         val records = mutableListOf<SyncRecord>()
@@ -324,6 +351,14 @@ object SyncEngine {
         }
         for ((recordId, known) in sync.known) {
             if (payloads.containsKey(recordId)) continue
+            // Local-only chats: keep the remote copy untouched.
+            if (frozenPrefixes.any { recordId == it || recordId.startsWith(it) }) {
+                records += SyncRecord(
+                    recordId, kindOf(recordId), known.syncUpdatedAtMs, known.syncDeviceId, known.syncSeq,
+                    deleted = known.deleted, payloadJson = "", payloadSha256 = known.payloadSha256,
+                )
+                continue
+            }
             // Artifact bodies are opt-in: turning the switch off (or a body
             // being unavailable locally) must not delete them remotely.
             if (recordId.startsWith("artifact:") || recordId.startsWith("artifactChunk:")) {
@@ -388,7 +423,7 @@ object SyncEngine {
             val r = remoteById[recordId]
             // A local artifact placeholder (body not held locally) never
             // wins over / deletes the remote body.
-            val localIsPlaceholder = l != null && (l.kind == "artifact" || l.kind == "artifactChunk") && l.payloadJson.isEmpty() && !l.deleted
+            val localIsPlaceholder = l != null && l.payloadJson.isEmpty() && !l.deleted
             when {
                 l == null && r != null -> { winners[recordId] = r; toApply += r }
                 r == null && l != null -> {
@@ -620,7 +655,16 @@ object SyncEngine {
                 else -> 5
             }
         }
+        val localOnlyGroupIds = groups.filter { !it.syncToOtherDevices }.map { it.id }.toSet()
+        val localOnlyDirectIds = directChats.filter { !it.syncToOtherDevices }.map { it.id }.toSet()
         for (rec in ordered) {
+            val recParts = rec.recordId.split(":", limit = 3)
+            if ((rec.kind == "group" || rec.kind == "message") &&
+                recParts.size >= 2 && recParts[1] in localOnlyGroupIds
+            ) continue
+            if ((rec.kind == "directChat" || rec.kind == "directMessage") &&
+                recParts.size >= 2 && recParts[1] in localOnlyDirectIds
+            ) continue
             when (rec.kind) {
                 "account" -> {
                     val id = rec.recordId.removePrefix("account:")
@@ -675,6 +719,9 @@ object SyncEngine {
                             memberModels = p.memberModels.ifEmpty {
                                 existing?.memberModels ?: emptyList()
                             },
+                            memoryIsolated = p.memoryIsolated,
+                            syncToOtherDevices = existing?.syncToOtherDevices ?: true,
+                            remoteCopyDeletePending = existing?.remoteCopyDeletePending ?: false,
                         )
                         groups = if (existing == null) groups + merged
                         else groups.map { if (it.id == p.id) merged else it }
@@ -726,6 +773,7 @@ object SyncEngine {
                                 id = p.id, member = p.member, title = p.title,
                                 createdAtMs = p.createdAtMs, updatedAtMs = p.updatedAtMs,
                                 model = p.model, messages = emptyList(),
+                                memoryIsolated = p.memoryIsolated,
                             )
                         } else {
                             directChats.map {
@@ -733,6 +781,7 @@ object SyncEngine {
                                     member = p.member, title = p.title,
                                     updatedAtMs = p.updatedAtMs,
                                     model = p.model ?: it.model,
+                                    memoryIsolated = p.memoryIsolated,
                                 )
                             }
                         }
@@ -869,7 +918,7 @@ object SyncEngine {
         requireSyncPassphrase(passphrase)
         var sync = ensureDeviceId(state.syncState)
         val payloads = derivePayloads(state, filesDir)
-        val (localRecords, stampedSync) = stampLocal(payloads, sync, nowMs)
+        val (localRecords, stampedSync) = stampLocal(payloads, sync, nowMs, frozenRecordPrefixes(state))
         sync = stampedSync
         val manifestPath = "$SYNC_REMOTE_DIR/$SYNC_MANIFEST_NAME"
         var downloaded = 0L
@@ -942,7 +991,7 @@ object SyncEngine {
         val newManifest = SyncManifest(
             version = 2, updatedAtMs = nowMs,
             entries = outcome.winners.values
-                .filterNot { (it.kind == "artifact" || it.kind == "artifactChunk") && it.payloadJson.isEmpty() && !it.deleted && entrySizes[it.recordId] == null }
+                .filterNot { it.payloadJson.isEmpty() && !it.deleted && entrySizes[it.recordId] == null }
                 .map { rec ->
                     SyncManifestEntry(
                         recordId = rec.recordId, kind = rec.kind, shard = shardName(rec.recordId),
@@ -982,10 +1031,10 @@ object SyncEngine {
     fun exportPackage(state: PersistedAppState, passphrase: String, filesDir: File?): ByteArray {
         requireSyncPassphrase(passphrase)
         val sync = ensureDeviceId(state.syncState)
-        val (records, _) = stampLocal(derivePayloads(state, filesDir), sync, System.currentTimeMillis())
+        val (records, _) = stampLocal(derivePayloads(state, filesDir), sync, System.currentTimeMillis(), frozenRecordPrefixes(state))
         val pkg = SyncPackage(
             version = 2, exportedAtMs = System.currentTimeMillis(), deviceId = sync.deviceId,
-            records = records.filterNot { (it.kind == "artifact" || it.kind == "artifactChunk") && it.payloadJson.isEmpty() },
+            records = records.filterNot { it.payloadJson.isEmpty() && !it.deleted },
         )
         val cipher = SessionCipher(passphrase, BackupCrypto.newSalt(), SYNC_PBKDF2_ITERATIONS)
         return cipher.encryptJson(canonicalJson(MuseJson.encodeToString(SyncPackage.serializer(), pkg)))
@@ -1007,7 +1056,7 @@ object SyncEngine {
         val cipher = SessionCipher(passphrase, salt, header.iterations)
         val pkg = MuseJson.decodeFromString(SyncPackage.serializer(), cipher.decryptToJson(raw))
         var sync = ensureDeviceId(state.syncState)
-        val (localRecords, stamped) = stampLocal(derivePayloads(state, filesDir), sync, nowMs)
+        val (localRecords, stamped) = stampLocal(derivePayloads(state, filesDir), sync, nowMs, frozenRecordPrefixes(state))
         sync = stamped
         val outcome = merge(localRecords, pkg.records, sync, nowMs)
         val (appliedState, applyWarnings) =

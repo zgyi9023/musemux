@@ -15,7 +15,12 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -25,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +60,9 @@ import org.museswitcher.android.data.BackupCrypto
 import org.museswitcher.android.data.BackupPayload
 import org.museswitcher.android.data.CookieParser
 import org.museswitcher.android.data.CookieSpec
+import org.museswitcher.android.data.LoginSync
+import org.museswitcher.android.data.LoginSyncAuditRecord
+import org.museswitcher.android.data.SyncedLoginRecord
 import org.museswitcher.android.data.DesktopBackupCollections
 import org.museswitcher.android.data.DirectChatRecord
 import org.museswitcher.android.data.ExternalAgentRecord
@@ -69,6 +79,7 @@ import org.museswitcher.android.data.PersistedAppState
 import org.museswitcher.android.data.QuickPromptRecord
 import org.museswitcher.android.data.ReleaseUpdateInfo
 import org.museswitcher.android.data.SyncEngine
+import org.museswitcher.android.data.UpdateCheckCache
 import org.museswitcher.android.data.UpdateInstaller
 import org.museswitcher.android.data.WebDavConfig
 import org.museswitcher.android.data.WebDavSync
@@ -84,6 +95,7 @@ import org.museswitcher.android.ui.DirectScreen
 import org.museswitcher.android.ui.GroupScreen
 import org.museswitcher.android.ui.QuotaScreen
 import org.museswitcher.android.ui.KeepAliveGuide
+import org.museswitcher.android.ui.ApprovalScreen
 import org.museswitcher.android.ui.RemoteHomeScreen
 import org.museswitcher.android.ui.RemoteScreen
 import org.museswitcher.android.data.remote.ScannedPairing
@@ -122,6 +134,7 @@ class MainActivity : ComponentActivity() {
     private var showUpdateDialog by mutableStateOf(false)
     private var updateDownloadProgress by mutableStateOf<Float?>(null)
     private var pendingInstallApk: File? = null
+    private var pendingAudioPermissionCallback: ((Boolean) -> Unit)? = null
     private var promptedUnknownSourcesForPending = false
     private var hasNotificationPerm by mutableStateOf(true)
 
@@ -140,6 +153,9 @@ class MainActivity : ComponentActivity() {
     // explicit secondary entry and never mixes with remote data.
     private var localMode by mutableStateOf(false)
     private var focusApprovals by mutableStateOf(false)
+    // 1.13.1 independent approval page; focus card from notification.
+    private var showApprovals by mutableStateOf(false)
+    private var approvalFocusCardId by mutableStateOf<String?>(null)
     private var showKeepAliveGuide by mutableStateOf(false)
     private lateinit var remoteController: RemoteController
     private var showMemoryBackup by mutableStateOf(false)
@@ -218,12 +234,28 @@ class MainActivity : ComponentActivity() {
         hasNotificationPerm = granted
         val isEn = isEn()
         if (granted) {
-            updateSettings(appState.settings.copy(notificationsEnabled = true))
+            MuseNotificationHelper.ensureChannel(applicationContext, isEn)
+            MuseNotificationHelper.ensureApprovalChannel(applicationContext, isEn)
+            updateSettings(
+                appState.settings.copy(
+                    notificationsEnabled = true,
+                    approvalNotificationsEnabled = true,
+                ),
+            )
             showMessage(AppLang.bi(isEn, "已开启后台通知提醒", "Background alerts enabled"))
         } else {
             updateSettings(appState.settings.copy(notificationsEnabled = false))
             showMessage(AppLang.bi(isEn, "未授予通知权限，可在系统设置中开启", "Notification permission denied"))
         }
+    }
+
+    // Runtime RECORD_AUDIO for in-page dictation (WebView media request).
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val callback = pendingAudioPermissionCallback
+        pendingAudioPermissionCallback = null
+        callback?.invoke(granted)
     }
 
     private val unknownSourcesLauncher = registerForActivityResult(
@@ -255,6 +287,7 @@ class MainActivity : ComponentActivity() {
         appState = store.load()
         hasNotificationPerm = MuseNotificationHelper.hasNotificationPermission(this)
         MuseNotificationHelper.ensureChannel(applicationContext, isEn())
+        MuseNotificationHelper.ensureApprovalChannel(applicationContext, isEn())
 
         webViewPool = ProfileWebViewPool(
             context = this,
@@ -285,6 +318,15 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onToast = { showMessage(it) },
+            onRequestAudioPermission = { callback ->
+                pendingAudioPermissionCallback = callback
+                try {
+                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: Exception) {
+                    pendingAudioPermissionCallback = null
+                    callback(false)
+                }
+            },
         )
         webViewPool.updateSettings(appState.settings)
 
@@ -399,6 +441,9 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onConfirmationsPending = { cards -> notifyRemoteConfirmations(cards) },
+            onLoginSyncLogout = { macAccountId, alias ->
+                executePhoneLogout(macAccountId, alias)
+            },
             onConfirmationsResolved = { ids ->
                 ids.forEach {
                     MuseNotificationHelper.cancelRemoteConfirmation(applicationContext, it)
@@ -441,7 +486,18 @@ class MainActivity : ComponentActivity() {
             selectAccount(initialAccount)
         }
 
-        // Silent background update check on launch (when enabled)
+        // Update-notification tap lands on the settings update card.
+        MuseNotificationHelper.ensureUpdateChannel(this, isEn())
+        if (intent?.getBooleanExtra(MuseNotificationHelper.EXTRA_OPEN_UPDATE, false) == true) {
+            showSettings = true
+            UpdateCheckCache.load(applicationContext)?.info?.let { cachedInfo ->
+                updateInfo = cachedInfo
+                if (cachedInfo.hasUpdate) showUpdateDialog = true
+            }
+        }
+
+        // Silent background update check on launch (when enabled,
+        // daily-cached inside runCheckUpdate)
         if (appState.settings.autoCheckUpdates) {
             runCheckUpdate(silent = true)
         }
@@ -487,6 +543,11 @@ class MainActivity : ComponentActivity() {
                         showQuota = false
                         return
                     }
+                    if (showApprovals) {
+                        showApprovals = false
+                        approvalFocusCardId = null
+                        return
+                    }
                     if (showRemote) {
                         showRemote = false
                         return
@@ -513,6 +574,23 @@ class MainActivity : ComponentActivity() {
         setContent {
             val english = AppLang.isEnglish(appState.settings.language)
             MuseAtelierTheme(darkModePref = appState.settings.darkMode) {
+                // IME fix (1.12.2): enableEdgeToEdge() makes the window
+                // decor not fit system windows, so adjustResize no longer
+                // shrinks the window and the keyboard covered every
+                // bottom composer. Padding the whole UI by the IME inset
+                // lifts composers above the keyboard on every screen
+                // (remote/local chat, group, pairing, search, settings,
+                // WebView). imePadding consumes the inset, so inner
+                // navigationBarsPadding() shrinks by the same amount:
+                // total bottom padding stays max(ime, navBar), with no
+                // double gap while typing. Dialogs/sheets live in their
+                // own windows and are handled separately.
+                val density = LocalDensity.current
+                val imeInsets = WindowInsets.ime
+                val imeVisible by remember(density, imeInsets) {
+                    derivedStateOf { imeInsets.getBottom(density) > 0 }
+                }
+                Box(modifier = Modifier.fillMaxSize().imePadding()) {
                 val drawerState = rememberDrawerState(DrawerValue.Closed)
                 val snackbarHostState = remember { SnackbarHostState() }
                 val scope = rememberCoroutineScope()
@@ -602,6 +680,7 @@ class MainActivity : ComponentActivity() {
 
                 if (showGroups) {
                     GroupScreen(
+                        imeVisible = imeVisible,
                         snackbarHostState = snackbarHostState,
                         accounts = appState.accounts,
                         externalAgents = appState.externalAgents,
@@ -667,6 +746,7 @@ class MainActivity : ComponentActivity() {
                     )
                 } else if (showDirect) {
                     DirectScreen(
+                        imeVisible = imeVisible,
                         snackbarHostState = snackbarHostState,
                         accounts = appState.accounts,
                         externalAgents = appState.externalAgents,
@@ -736,6 +816,15 @@ class MainActivity : ComponentActivity() {
                         onSetModel = { chatId, model ->
                             directDispatcher.setDirectChatModel(chatId, model)
                         },
+                        onUpdateChat = { updated ->
+                            persist(
+                                appState.copy(
+                                    directChats = appState.directChats.map {
+                                        if (it.id == updated.id) updated else it
+                                    },
+                                ),
+                            )
+                        },
                         onShowMessage = { showMessage(it) },
                     )
                 } else if (showQuota) {
@@ -751,6 +840,24 @@ class MainActivity : ComponentActivity() {
                             selectAccount(acc)
                         },
                     )
+                } else if (showApprovals) {
+                    ApprovalScreen(
+                        snackbarHostState = snackbarHostState,
+                        controller = remoteController,
+                        isEn = english,
+                        focusCardId = approvalFocusCardId,
+                        onBack = {
+                            showApprovals = false
+                            approvalFocusCardId = null
+                        },
+                        onShowMessage = { showMessage(it) },
+                        onOpenRemoteSettings = {
+                            showApprovals = false
+                            approvalFocusCardId = null
+                            focusApprovals = false
+                            showRemote = true
+                        },
+                    )
                 } else if (showRemote) {
                     RemoteScreen(
                         snackbarHostState = snackbarHostState,
@@ -760,9 +867,16 @@ class MainActivity : ComponentActivity() {
                         queuedCount = appState.remoteQueue.size,
                         keepAlive = appState.remoteKeepAlive,
                         guideDismissed = appState.keepAliveGuideDismissed,
-                        notificationsEnabled = appState.settings.notificationsEnabled,
+                        notificationsEnabled =
+                            appState.settings.approvalNotificationsEnabled,
                         focusApprovals = focusApprovals,
                         isEn = english,
+                        onOpenApprovals = {
+                            showRemote = false
+                            focusApprovals = false
+                            approvalFocusCardId = null
+                            showApprovals = true
+                        },
                         onBack = { showRemote = false; focusApprovals = false },
                         onShowMessage = { showMessage(it) },
                         onGuideDismissedChange = { dismissed ->
@@ -850,6 +964,9 @@ class MainActivity : ComponentActivity() {
                         onBack = { showSettings = false },
                         onUpdateSettings = { next -> updateSettings(next) },
                         onToggleNotifications = { enabled -> handleToggleNotifications(enabled) },
+                        onToggleApprovalNotifications = { enabled ->
+                            handleToggleApprovalNotifications(enabled)
+                        },
                         onTestWebDav = { dav -> runTestWebDav(dav) },
                         onPullWebDav = { dav, pass -> runPullWebDav(dav, pass) },
                         onPushWebDav = { dav, pass -> runPushWebDav(dav, pass) },
@@ -873,6 +990,12 @@ class MainActivity : ComponentActivity() {
                         onCheckUpdate = { runCheckUpdate(silent = false) },
                         onInstallUpdate = { info -> runInstallUpdate(info) },
                         onOpenUrl = { url -> openExternalTrustedUrl(url) },
+                        syncedLogins = appState.syncedLogins,
+                        loginSyncAudit = appState.loginSyncAudit,
+                        onReceiveLoginSync = { receiveLoginSync() },
+                        onClearSyncedLogin = { accountId ->
+                            clearSyncedLogin(accountId)
+                        },
                         onOpenKeepAliveGuide = {
                             // Reopen the guide from settings: clear dismissal
                             // and jump to the remote page guide card.
@@ -888,6 +1011,7 @@ class MainActivity : ComponentActivity() {
                     )
                 } else if (!localMode) {
                     RemoteHomeScreen(
+                        imeVisible = imeVisible,
                         snackbarHostState = snackbarHostState,
                         controller = remoteController,
                         pairing = appState.remotePairing,
@@ -895,6 +1019,10 @@ class MainActivity : ComponentActivity() {
                         onOpenRemoteSettings = { focus ->
                             focusApprovals = focus
                             showRemote = true
+                        },
+                        onOpenApprovals = {
+                            approvalFocusCardId = null
+                            showApprovals = true
                         },
                         onOpenSettings = { showSettings = true },
                         onOpenLocalMode = { localMode = true },
@@ -905,6 +1033,8 @@ class MainActivity : ComponentActivity() {
                         drawerState = drawerState,
                         snackbarHostState = snackbarHostState,
                         accounts = appState.accounts,
+                        syncedLoginAccountIds = appState.syncedLogins
+                            .map { it.accountId }.toSet(),
                         activeAccountId = appState.activeAccountId,
                         pageProgress = pageProgress,
                         multiProfileSupported = webViewPool.isMultiProfileSupported,
@@ -942,6 +1072,23 @@ class MainActivity : ComponentActivity() {
                         },
                         onReload = { webViewPool.reloadActive() },
                         onGoHome = { webViewPool.goHomeActive() },
+                        onNewChat = {
+                            webViewPool.newChatActive { ok ->
+                                showMessage(
+                                    if (ok) {
+                                        AppLang.bi(
+                                            english, "已新建会话", "New chat started",
+                                        )
+                                    } else {
+                                        AppLang.bi(
+                                            english,
+                                            "没找到新建会话入口，页面可能还没加载完，稍后重试",
+                                            "New-chat control not found yet; retry after the page loads",
+                                        )
+                                    },
+                                )
+                            }
+                        },
                         onOpenSettings = {
                             showSettings = true
                             scope.launch { drawerState.close() }
@@ -1126,6 +1273,7 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
+                } // imePadding Box
             }
         }
     }
@@ -1183,6 +1331,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra(MuseNotificationHelper.EXTRA_OPEN_UPDATE, false)) {
+            showSettings = true
+            UpdateCheckCache.load(applicationContext)?.info?.let { cachedInfo ->
+                updateInfo = cachedInfo
+                if (cachedInfo.hasUpdate) showUpdateDialog = true
+            }
+            return
+        }
         if (handleRemoteIntent(intent)) return
         val targetId = intent.getStringExtra(MuseNotificationHelper.EXTRA_ACCOUNT_ID) ?: return
         val acc = appState.accounts.firstOrNull { it.id == targetId } ?: return
@@ -1219,10 +1375,23 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.getBooleanExtra(RemoteKeepAliveService.EXTRA_OPEN_REMOTE, false)) {
             localMode = false
-            showRemote = true
-            focusApprovals = intent.getBooleanExtra(
+            val openApprovals = intent.getBooleanExtra(
                 RemoteKeepAliveService.EXTRA_OPEN_APPROVALS, false,
             )
+            if (openApprovals) {
+                // Approval notification: straight to the approval page,
+                // focused on that card (1.13.1).
+                showRemote = false
+                focusApprovals = false
+                approvalFocusCardId = intent.getStringExtra(
+                    RemoteKeepAliveService.EXTRA_APPROVAL_CARD_ID,
+                )
+                showApprovals = true
+            } else {
+                showApprovals = false
+                showRemote = true
+                focusApprovals = false
+            }
             remoteController.ensureConnected()
             // Re-pull pending cards right away (notification tap path).
             lifecycleScope.launch { remoteController.refreshConfirmations() }
@@ -1240,8 +1409,10 @@ class MainActivity : ComponentActivity() {
     private fun notifyRemoteConfirmations(
         cards: List<org.museswitcher.android.data.remote.RemoteConfirmation>,
     ) {
-        if (!appState.settings.notificationsEnabled) return
-        if (isAppForeground && (showRemote || !localMode)) return
+        // Approval alerts have their own switch; the task-completion
+        // switch must not silence confirmation cards (batch A 7+8).
+        if (!appState.settings.approvalNotificationsEnabled) return
+        if (isAppForeground && (showApprovals || showRemote || !localMode)) return
         if (!MuseNotificationHelper.hasNotificationPermission(this)) return
         cards.take(3).forEach { card ->
             MuseNotificationHelper.notifyRemoteConfirmation(
@@ -1258,11 +1429,13 @@ class MainActivity : ComponentActivity() {
         if (accId != appState.activeAccountId && botState == "idle") {
             webViewPool.pauseIfBackgroundIdle(accId)
         }
-        if (prev == null || !appState.settings.notificationsEnabled) return
+        if (prev == null) return
         val shouldNotifyBackground = !isAppForeground || accId != appState.activeAccountId
         if (!shouldNotifyBackground) return
 
-        if (prev.botState != "needs_auth" && botState == "needs_auth") {
+        if (prev.botState != "needs_auth" && botState == "needs_auth" &&
+            appState.settings.approvalNotificationsEnabled
+        ) {
             MuseNotificationHelper.notifyAccountEvent(
                 context = applicationContext,
                 accountId = accId,
@@ -1270,7 +1443,9 @@ class MainActivity : ComponentActivity() {
                 isApproval = true,
                 isEn = isEn(),
             )
-        } else if (prev.botState == "working" && botState == "idle") {
+        } else if (prev.botState == "working" && botState == "idle" &&
+            appState.settings.notificationsEnabled
+        ) {
             MuseNotificationHelper.notifyAccountEvent(
                 context = applicationContext,
                 accountId = accId,
@@ -1293,6 +1468,25 @@ class MainActivity : ComponentActivity() {
         } else {
             MuseNotificationHelper.ensureChannel(applicationContext, isEn())
             updateSettings(appState.settings.copy(notificationsEnabled = true))
+        }
+    }
+
+    private fun handleToggleApprovalNotifications(enabled: Boolean) {
+        if (!enabled) {
+            updateSettings(
+                appState.settings.copy(approvalNotificationsEnabled = false),
+            )
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !MuseNotificationHelper.hasNotificationPermission(this)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            MuseNotificationHelper.ensureApprovalChannel(applicationContext, isEn())
+            updateSettings(
+                appState.settings.copy(approvalNotificationsEnabled = true),
+            )
         }
     }
 
@@ -1566,6 +1760,195 @@ class MainActivity : ComponentActivity() {
                 if (index == -1) "All conflict copies cleared" else "Conflict copy dismissed",
             )
         )
+    }
+
+    // ---- 1.13.7 login-state sync (receive / clear / Mac logout) ----------
+
+    private fun loginSyncAudit(action: String, alias: String, source: String) {
+        persist(
+            appState.copy(
+                loginSyncAudit = (appState.loginSyncAudit + LoginSyncAuditRecord(
+                    atMs = System.currentTimeMillis(),
+                    action = action, alias = alias, source = source,
+                )).takeLast(100),
+            ),
+        )
+    }
+
+    /** Receive button in settings: LAN E2E pull, inject, wrap-store. */
+    private fun receiveLoginSync() {
+        lifecycleScope.launch {
+            try {
+                showMessage(
+                    AppLang.bi(
+                        isEn(),
+                        "正在经局域网加密通道接收登录态…",
+                        "Receiving login state over the LAN encrypted channel…",
+                    ),
+                )
+                val data = remoteController.pullLoginSync()
+                val received = LoginSync.parsePullResponse(data)
+                val hostName = data["hostName"]?.let {
+                    (it as? kotlinx.serialization.json.JsonPrimitive)?.content
+                } ?: ""
+                withContext(Dispatchers.Main) {
+                    var accounts = appState.accounts
+                    var synced = appState.syncedLogins
+                    val aliases = mutableListOf<String>()
+                    for (rec in received) {
+                        val existing = LoginSync.matchLocalAccount(rec, accounts)
+                        val local = existing ?: AccountRecord(
+                            id = rec.macAccountId,
+                            alias = rec.alias,
+                            email = rec.email,
+                            avatarColor = AVATAR_PALETTE[
+                                accounts.size % AVATAR_PALETTE.size
+                            ],
+                            authState = "authenticated",
+                        ).also { accounts = accounts + it }
+                        if (existing != null && existing.authState == "logged_out") {
+                            accounts = accounts.map {
+                                if (it.id == local.id) {
+                                    it.copy(authState = "authenticated")
+                                } else {
+                                    it
+                                }
+                            }
+                        }
+                        webViewPool.importCookiesToProfile(local, rec.cookies)
+                        val (wrapIv, wrapped) = LoginSync.wrapCookies(rec.cookies)
+                        synced = synced.filterNot {
+                            it.macAccountId == rec.macAccountId
+                        } + SyncedLoginRecord(
+                            accountId = local.id,
+                            macAccountId = rec.macAccountId,
+                            alias = rec.alias,
+                            syncedAtMs = System.currentTimeMillis(),
+                            cookieCount = rec.cookies.size,
+                            wrappedCookies = wrapped,
+                            wrapIv = wrapIv,
+                            hostName = hostName,
+                        )
+                        aliases.add(rec.alias)
+                    }
+                    val firstLocal = accounts.firstOrNull {
+                        it.id in synced.map { r -> r.accountId }
+                    }
+                    persist(
+                        appState.copy(
+                            accounts = accounts, syncedLogins = synced,
+                            activeAccountId = appState.activeAccountId
+                                ?: firstLocal?.id,
+                        ),
+                    )
+                    if (appState.activeAccountId == firstLocal?.id &&
+                        firstLocal != null
+                    ) {
+                        webViewPool.showAccount(firstLocal)
+                    }
+                    aliases.forEach { loginSyncAudit("received", it, "mac-lan") }
+                    showMessage(
+                        AppLang.bi(
+                            isEn(),
+                            "已接收 ${aliases.size} 个账号登录态（${aliases.joinToString("、")}），" +
+                                "切到本机模式即可免重登；若打开仍要登录，说明同步已过期，请手动登录或重新同步",
+                            "Received login state for ${aliases.size} account(s); " +
+                                "open local mode to use them. If asked to sign in, it expired — sign in manually or re-sync",
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                showMessage(
+                    e.message ?: AppLang.bi(
+                        isEn(),
+                        "接收登录态失败，请确认 Mac 已勾选确认且手机与 Mac 同一局域网，或手动登录",
+                        "Receive failed; confirm the Mac offer and same LAN, or sign in manually",
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Clear one synced login locally (settings button). */
+    private fun clearSyncedLogin(localAccountId: String) {
+        val record = appState.syncedLogins
+            .firstOrNull { it.accountId == localAccountId } ?: return
+        val account = appState.accounts.firstOrNull { it.id == localAccountId }
+        if (account != null) {
+            val cookies = LoginSync.unwrapCookies(record.wrapIv, record.wrappedCookies)
+            if (cookies != null) {
+                webViewPool.clearSyncedCookies(account, cookies)
+            } else {
+                webViewPool.clearAccountSession(account)
+            }
+        }
+        persist(
+            appState.copy(
+                syncedLogins = appState.syncedLogins
+                    .filterNot { it.accountId == localAccountId },
+            ),
+        )
+        loginSyncAudit("cleared_local", record.alias, "phone-settings")
+        showMessage(
+            AppLang.bi(
+                isEn(),
+                "已清除「${record.alias}」的同步登录态",
+                "Cleared synced login for ${record.alias}",
+            ),
+        )
+    }
+
+    /**
+     * Execute a verified Mac phone-logout command: clear the synced
+     * cookies AND the account's WebView session, drop the record,
+     * audit, and if the user is currently in that account, tell them
+     * and leave local mode. Returns true so the ack is sent even if
+     * the account is not present locally (goal state already met).
+     */
+    private suspend fun executePhoneLogout(
+        macAccountId: String,
+        alias: String,
+    ): Boolean = withContext(Dispatchers.Main) {
+        val record = appState.syncedLogins
+            .firstOrNull { it.macAccountId == macAccountId }
+        val localId = record?.accountId ?: macAccountId
+        val account = appState.accounts.firstOrNull { it.id == localId }
+        if (account != null) {
+            webViewPool.clearAccountSession(account)
+            if (account.authState != "logged_out") {
+                mutateAccount(account.id) { it.copy(authState = "logged_out") }
+            }
+        }
+        if (record != null) {
+            persist(
+                appState.copy(
+                    syncedLogins = appState.syncedLogins
+                        .filterNot { it.macAccountId == macAccountId },
+                ),
+            )
+        }
+        val label = record?.alias ?: alias.ifBlank { account?.alias ?: macAccountId }
+        loginSyncAudit("logout_by_mac", label, "mac-command")
+        if (appState.activeAccountId == localId && localMode) {
+            localMode = false
+            showSettings = false
+            showMessage(
+                AppLang.bi(
+                    isEn(),
+                    "「$label」已被 Mac 登出，手机登录态已清除，已回到账号列表",
+                    "$label was signed out by the Mac; local login cleared",
+                ),
+            )
+        } else {
+            showMessage(
+                AppLang.bi(
+                    isEn(),
+                    "「$label」已被 Mac 登出，手机登录态已清除",
+                    "$label was signed out by the Mac; local login cleared",
+                ),
+            )
+        }
+        true
     }
 
     private fun selectAccount(account: AccountRecord) {
@@ -2064,24 +2447,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Update check (1.13.2): automatic (silent) checks use the daily
+     * cache — GitHub is queried at most once per 24h and a fresh
+     * cached result only refreshes the settings card. Manual checks
+     * always hit the network. A newly discovered version posts one
+     * low-importance「版本更新」notification (never the approval
+     * channel); nothing downloads or installs without the user's
+     * tap + the system install confirmation. Network failures are
+     * reported as-is on manual checks, stay silent on automatic
+     * ones, and never refresh the cache timestamp.
+     */
     private fun runCheckUpdate(silent: Boolean) {
         lifecycleScope.launch {
+            val cached = UpdateCheckCache.load(applicationContext)
+            if (silent && UpdateCheckCache.isFresh(cached, System.currentTimeMillis())) {
+                // Recompute hasUpdate against the installed version in
+                // case the app was upgraded since the cache was saved.
+                val info = cached!!.info.copy(
+                    hasUpdate = WebDavSync.compareSemver(
+                        cached.info.version, BuildConfig.VERSION_NAME,
+                    ) > 0,
+                )
+                updateInfo = info
+                return@launch
+            }
             if (!silent) {
                 busyStatus = AppLang.bi(isEn(), "正在检查 GitHub 最新版本…", "Checking GitHub releases…")
             }
             try {
                 val info = WebDavSync.fetchLatestRelease(BuildConfig.VERSION_NAME)
                 updateInfo = info
+                var notifiedVersion = cached?.notifiedVersion
+                if (info.hasUpdate && notifiedVersion != info.version) {
+                    val summary = info.notesFor(isEn()).lineSequence()
+                        .map { it.trim().trimStart('-', '*', ' ') }
+                        .firstOrNull { it.isNotBlank() }
+                        ?.take(120) ?: ""
+                    MuseNotificationHelper.notifyUpdateAvailable(
+                        applicationContext, info.tagName, summary, isEn(),
+                    )
+                    notifiedVersion = info.version
+                }
+                UpdateCheckCache.save(applicationContext, info, notifiedVersion)
                 if (info.hasUpdate) {
                     showUpdateDialog = true
                 } else if (!silent) {
-                    showMessage(
-                        AppLang.bi(
-                            isEn(),
-                            "当前已是最新版本（v${BuildConfig.VERSION_NAME}）",
-                            "Already up to date (v${BuildConfig.VERSION_NAME})",
-                        )
-                    )
+                    showMessage(info.statusMessage(BuildConfig.VERSION_NAME, isEn()))
                 }
             } catch (e: Exception) {
                 if (!silent) {
@@ -2113,7 +2525,7 @@ class MainActivity : ComponentActivity() {
                     showMessage(
                         AppLang.bi(
                             isEn(),
-                            "新版 APK 已校验就绪，回到应用将自动安装",
+                            "SHA-256 校验通过，新版 APK 已就绪，回到应用将打开系统安装确认",
                             "Verified APK ready — return to app to install",
                         )
                     )

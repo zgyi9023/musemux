@@ -199,3 +199,61 @@ object UpdateInstaller {
         return InstallOutcome.INSTALLER_LAUNCHED
     }
 }
+
+
+/**
+ * Daily update-check cache (1.13.2). Automatic checks hit GitHub at
+ * most once per 24h; the cached result drives the settings card and
+ * the once-per-version notification. Manual checks always go to the
+ * network. Only successful checks refresh the timestamp, so a
+ * network failure never suppresses the next automatic retry.
+ */
+object UpdateCheckCache {
+    private const val PREFS = "musemux_update_check"
+    const val FRESH_MS = 24L * 60 * 60 * 1000
+
+    data class Cached(val info: ReleaseUpdateInfo, val notifiedVersion: String?)
+
+    fun load(context: Context): Cached? {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val tag = p.getString("tagName", null) ?: return null
+        val checkedAt = p.getLong("checkedAtMs", 0L)
+        if (checkedAt <= 0L) return null
+        return Cached(
+            info = ReleaseUpdateInfo(
+                tagName = tag,
+                version = p.getString("version", "") ?: "",
+                releaseNotesZh = p.getString("releaseNotesZh", "") ?: "",
+                releaseNotesEn = p.getString("releaseNotesEn", "") ?: "",
+                htmlUrl = p.getString("htmlUrl", "") ?: "",
+                apkDownloadUrl = p.getString("apkDownloadUrl", null),
+                apkSha256 = p.getString("apkSha256", null),
+                apkSha256Url = p.getString("apkSha256Url", null),
+                apkSizeBytes = p.getLong("apkSizeBytes", 0L),
+                hasUpdate = p.getBoolean("hasUpdate", false),
+                checkedAtMs = checkedAt,
+            ),
+            notifiedVersion = p.getString("notifiedVersion", null),
+        )
+    }
+
+    fun isFresh(cached: Cached?, nowMs: Long): Boolean =
+        cached != null && nowMs - cached.info.checkedAtMs in 0 until FRESH_MS
+
+    fun save(context: Context, info: ReleaseUpdateInfo, notifiedVersion: String?) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("tagName", info.tagName)
+            .putString("version", info.version)
+            .putString("releaseNotesZh", info.releaseNotesZh)
+            .putString("releaseNotesEn", info.releaseNotesEn)
+            .putString("htmlUrl", info.htmlUrl)
+            .putString("apkDownloadUrl", info.apkDownloadUrl)
+            .putString("apkSha256", info.apkSha256)
+            .putString("apkSha256Url", info.apkSha256Url)
+            .putLong("apkSizeBytes", info.apkSizeBytes)
+            .putBoolean("hasUpdate", info.hasUpdate)
+            .putLong("checkedAtMs", info.checkedAtMs)
+            .putString("notifiedVersion", notifiedVersion)
+            .apply()
+    }
+}

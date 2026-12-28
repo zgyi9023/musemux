@@ -217,6 +217,11 @@ data class DirectChatRecord(
     /** Remembered model for this conversation (API/CLI; Muse = default). */
     val model: String? = null,
     val messages: List<GroupChatMessage> = emptyList(),
+    /** 1.13.8 per-chat isolation switches (see Mac Models.swift). */
+    val syncToOtherDevices: Boolean = true,
+    val memoryIsolated: Boolean = false,
+    val remoteCopyDeletePending: Boolean = false,
+    val isolationEpoch: Int = 0,
 )
 
 @Serializable
@@ -241,6 +246,10 @@ data class GroupChatRecord(
     val briefAcks: List<GroupBriefAck> = emptyList(),
     /** P1 per-member model choice in this group (item 7). */
     val memberModels: List<GroupMemberModel> = emptyList(),
+    /** 1.13.8 per-chat isolation switches (see Mac Models.swift). */
+    val syncToOtherDevices: Boolean = true,
+    val memoryIsolated: Boolean = false,
+    val remoteCopyDeletePending: Boolean = false,
 )
 
 /**

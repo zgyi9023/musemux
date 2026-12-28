@@ -200,7 +200,12 @@ data class AppSettings(
     val darkMode: String = "system", // "system" | "light" | "dark"
     val language: String = "system", // "system" | "zh-CN" | "en-US"
     val notificationsEnabled: Boolean = true,
-    val autoCheckUpdates: Boolean = false,
+    /** Approval alerts have their own switch + channel (batch A 7+8),
+     *  independent of task-completion notifications above. */
+    val approvalNotificationsEnabled: Boolean = true,
+    // 1.13.2: update checks default ON for fresh installs (at most
+    // once a day, cached). Stored choices are never overridden.
+    val autoCheckUpdates: Boolean = true,
     val quickPrompts: List<QuickPromptRecord> = DEFAULT_QUICK_PROMPTS,
     val webDav: WebDavConfig = WebDavConfig(),
     /** Group dispatch prefers the protocol sidecar, DOM as fallback (Mac parity). */
@@ -286,10 +291,51 @@ data class PersistedAppState(
     val remoteKeepAlive: Boolean = false,
     /** Confirmation card ids already surfaced (notification dedupe). */
     val notifiedConfirmationIds: List<String> = emptyList(),
+    /** 1.13.5: cards the user manually ignored on this phone. They
+     *  stay out of 待审批 across refresh/reconnect until the Mac
+     *  syncs a real result for the same cardId, which overwrites
+     *  the manual-ignore history entry. Device-local, never synced,
+     *  and ignoring never sends a decision to the Mac. */
+    val ignoredConfirmationIds: List<String> = emptyList(),
+    /** 1.13.5: phone-local approval history (manual ignores and
+     *  cards that vanished from the Mac pending set without a Mac
+     *  history record). Merged with Mac history by cardId. */
+    val localApprovalHistory: List<LocalApprovalHistoryRecord> = emptyList(),
     /** Keep-alive guide: user chose 不再提醒 (reopenable from settings). */
     val keepAliveGuideDismissed: Boolean = false,
     /** Keep-alive guide snoozed until this time after 跳过. */
     val keepAliveGuideSnoozedUntilMs: Long = 0L,
+    /** 1.13.7 login-state synced from the Mac (LAN E2E only).
+     *  Cookies are Keystore-wrapped ciphertext; device-local, never
+     *  synced via WebDAV/backup. */
+    val syncedLogins: List<SyncedLoginRecord> = emptyList(),
+    /** 1.13.7 phone-local login-sync audit (time/account/source). */
+    val loginSyncAudit: List<LoginSyncAuditRecord> = emptyList(),
+)
+
+/** One account whose login state was synced from the Mac. */
+@Serializable
+data class SyncedLoginRecord(
+    /** Local account id on this phone. */
+    val accountId: String,
+    /** Account id on the Mac (logout commands address this). */
+    val macAccountId: String,
+    val alias: String,
+    val syncedAtMs: Long = 0L,
+    val cookieCount: Int = 0,
+    /** Keystore-wrapped cookie JSON (AES-256-GCM ct||tag, base64). */
+    val wrappedCookies: String = "",
+    val wrapIv: String = "",
+    val hostName: String = "",
+)
+
+@Serializable
+data class LoginSyncAuditRecord(
+    val atMs: Long = 0L,
+    /** received | cleared_local | logout_by_mac */
+    val action: String = "",
+    val alias: String = "",
+    val source: String = "",
 )
 
 /**
@@ -320,6 +366,21 @@ data class RemoteLanPairingRecord(
     val wrapIv: String,
     val pairedAtMs: Long = 0L,
     val lastConnectedAtMs: Long = 0L,
+)
+
+@Serializable
+data class LocalApprovalHistoryRecord(
+    val cardId: String = "",
+    val member: String = "",
+    val group: String = "",
+    val kind: String = "group",
+    val decisionLabel: String = "",
+    val atMs: Long = 0L,
+    /** manual_ignored | resolved | expired */
+    val result: String = "",
+    val summary: String = "",
+    /** mac | phone-relay | phone-lan | manual */
+    val source: String = "manual",
 )
 
 @Serializable
@@ -366,9 +427,22 @@ data class ReleaseUpdateInfo(
     val apkSha256Url: String?,
     val apkSizeBytes: Long = 0L,
     val hasUpdate: Boolean,
+    val checkedAtMs: Long = 0L,
 ) {
     fun notesFor(isEn: Boolean): String =
         if (isEn) releaseNotesEn.ifBlank { releaseNotesZh } else releaseNotesZh.ifBlank { releaseNotesEn }
+
+    /** Accurate status line: never a downgrade prompt when the
+     *  installed build is ahead of the public release. */
+    fun statusMessage(currentVersion: String, isEn: Boolean): String = when {
+        hasUpdate -> if (isEn) "New version $tagName available"
+            else "发现新版本 $tagName"
+        WebDavSync.compareSemver(version, currentVersion) < 0 ->
+            if (isEn) "Current v$currentVersion is ahead of the public latest $tagName — up to date, no downgrade"
+            else "当前 v$currentVersion 高于公开最新 $tagName，已是最新，不会降级"
+        else -> if (isEn) "Up to date ($tagName)"
+            else "当前已是最新版本（$tagName）"
+    }
 }
 
 @Serializable

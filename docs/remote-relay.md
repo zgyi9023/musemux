@@ -46,7 +46,7 @@
 | 9 | 密钥丢失/设备丢失 | 中/高 | 手机丢：Mac 设备列表一键撤销（中继 revoke 踢线 + 删登记），旧 token/身份立即失效。Mac 身份私钥丢：生成新身份+新 room，全部设备重新配对（legacy key 同步轮换）。身份私钥存 Keychain/Keystore 不可导出，一期不做云备份 |
 | 10 | DO hibernation 后内存状态丢失 | 中/低 | 中继状态只放 DO storage（hostTokenHash、allow 表）与 socket attachment（device/paired）；频控计数在内存，休眠重置可接受。Mac/Android 不假设中继记得会话 |
 | 11 | 协议双端实现不一致（签名编码、ECDH 共享秘密填充） | 中/中 | 本文固定编码（§6）+ 测试向量（§6.6）；两端先过向量再联调 |
-| 12 | 确认卡远程批准被滥用/所见非所批 | 低/高 | 1.11.0 二期（§7.3）：仅 bound 设备 + Mac opt-in（默认关）+ 结构化摘要/选项所见即所批 + 设备密钥签名 + 60 分钟窗口过期回 Mac + 二次确认 + 审计留痕；legacy/LAN 明确拒绝决定 |
+| 12 | 确认卡远程批准被滥用/所见非所批 | 低/高 | 1.11.0 二期（§7.3）：仅 bound 设备 + Mac opt-in（默认关）+ 结构化摘要/选项所见即所批 + 设备密钥签名 + 60 分钟窗口过期回 Mac + 手机一次点选即提交（1.13.4 起无二次确认弹窗）+ 审计留痕；legacy/令牌-only LAN 明确拒绝决定；1.13.5 起已绑定设备可经 LAN E2E 会话审批（§7.3） |
 
 ## 3. 加密选型
 
@@ -306,8 +306,29 @@ legacy PWA 现有方法集含 `relay.approvePending` 与 sendChat，权限显著
   账号、群/类型、操作摘要、displayHint、卡片自身选项、到达时间与远程窗口过期时间。
 - **Mac opt-in**：`RelayConfig.allowRemoteApproval` 默认关，手机互联设置里手动开启；
   配对当时承诺手机不能批准，升级不会让已绑定设备静默获得审批权。
-- **仅 bound 设备**：`relay.decideConfirmation` 只接受 boundDevice 调用者，
-  legacy PWA / LAN 明确拒绝（`method_not_allowed`），即使它们保留历史方法集。
+- **仅 bound 设备**：`relay.decideConfirmation` 只接受 boundDevice 调用者
+  （中继 e2ee2 会话，或 1.13.5 起的局域网 E2E 会话 `boundDeviceLan`）；
+  legacy PWA / 令牌-only LAN 明确拒绝（`method_not_allowed`），即使它们保留历史方法集。
+- **局域网直连审批（1.13.5）**：LAN HTTP 本身是令牌鉴权的明文通道，确认卡详情与
+  决定不走明文：已绑定手机先以 `relay.lanHandshake` 做与中继同套的签名
+  hs.hello/hs.welcome（transcript/签名串/AAD 中的 roomId 换为通道 id `lan`，
+  与中继会话域分离），派生 P-256 ECDH + HKDF + AES-256-GCM 会话密钥后，
+  `relay.confirmations` / `relay.decideConfirmation` 只以 e2ee2 帧传输
+  （seq 派生 nonce、严格递增防帧重放、AAD 绑定、ts ±90s）。LAN 决定签名串为
+  `musemux-remote/v2/decide-lan\n{deviceId}\n{cardId}\n{decision}\n{clientRequestId}\n{nonce}\n{ts}`，
+  nonce 16 字节随机、Mac 缓存 10 分钟防决定重放；Mac 开关
+  `allowRemoteApproval` 仍总控，审计来源记 `phone-lan`。未绑定设备握手被拒
+  （`device_revoked` + 引导先扫中继码绑定），其卡列表仍可经令牌通道只读查看
+  （与 1.13.5 前一致），但决定永不明文发送。残余风险：非审批的 LAN 流量
+  （snapshot/聊天/群聊）仍是令牌鉴权的明文 HTTP，同局域网嗅探可见；审批
+  详情/决定已加密，不在此列。
+- **审批状态同步与手动忽略（1.13.5）**：`relay.confirmations` 的 history
+  带 `cardId/result/atMs/source`（`mac`/`phone-relay`/`phone-lan`），含 Mac
+  本地决定与远程窗口过期合成记录；Mac 待批集合变化时经中继推
+  `confirmation.pending`/`confirmation.decided`，LAN 靠轮询/下拉刷新，手机
+  每次刷新以 Mac 为准按待批差集对账（已批/已拒/已过期/消失卡移入历史）。
+  手机卡片「忽略」仅本机移除并记 `manual_ignored`，不向 Mac 发送决定；
+  Mac 真实结果到达后按 cardId 覆盖手动忽略记录。
 - **签名决定**：手机以设备身份私钥（Keystore 不可导出）对
   `musemux-remote/v2/decide\n{deviceId}\n{cardId}\n{decision}\n{clientRequestId}\n{ts}`
   做 ECDSA-SHA256 签名，Mac 用登记公钥验签，ts ±90s，决定必须在卡片选项内。
@@ -318,7 +339,7 @@ legacy PWA 现有方法集含 `relay.approvePending` 与 sendChat，权限显著
 - **审计留痕**：受理即写 Mac 本地审计（时间、设备 id/名、类型、账号、群、决定、
   摘要、clientRequestId），后台续跑完成后回填结果（resumed/waiting_again/error）；
   上限 200 条，设备本地存储、不同步、不进 .musebackup。手机互联弹窗显示最近 10 条。
-- **手机端**：选项点击后二次确认（复述摘要与决定）；新卡经中继长连接事件 +
+- **手机端**：选项一次点选即提交（1.13.4 起去掉二次确认弹窗；允许实心/拒绝红框区分，执行中禁用防连点，仍需手动点选 + 设备签名）；新卡经中继长连接事件 +
   15s 轮询补拉，逐卡弹系统通知（专用高优先级渠道，声音/振动按系统默认），
   点通知直达远程审批列表；已处理卡的通知自动取消。通知去重按 cardId 持久化。
 - **无第三方推送的取舍**：不接 FCM。App 后台靠可选保活前台服务（默认关、用户开启
@@ -384,4 +405,4 @@ Mac：① RelayConfig 加 `devices:[BoundDevice]`、host 身份私钥入 Keychai
 Android：① Keystore P-256 身份密钥 + deviceId；② 扫码解析 `musemux://pair` + 手输短码；
 ③ OkHttp WS（Authorization 头、ping 15s、重连退避 1/2/4…30s 带抖动、回前台重连）；
 ④ pair/hs 握手 + SAS 显示 + e2ee2 编解码（先过 §6.6 向量）；⑤ 派活 UI + 本地排队 +
-status 对账 + 确认卡审批（二次确认/签名/通知/保活引导）；⑥ 前台服务仅在用户开启保活时。
+status 对账 + 确认卡审批（一次点选/签名/通知/保活引导）；⑥ 前台服务仅在用户开启保活时。

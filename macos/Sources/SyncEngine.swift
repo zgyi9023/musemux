@@ -170,11 +170,15 @@ struct SyncGroupPayload: Codable {
   var brief: GroupBrief?
   var briefAcks: [GroupBriefAck] = []
   var memberModels: [GroupMemberModel] = []
+  // 1.13.8: isolation state of a SYNCED chat travels with it.
+  // Local-only chats never produce sync records at all.
+  var memoryIsolated: Bool = false
 
   enum CodingKeys: String, CodingKey {
     case id, name, members, createdAtMs, sharedContext, sharedSkills
     case memberRoles, workflowMode, maxRelayHops, threadBindings
     case protocolSessions, protocolTopicEpoch, brief, briefAcks, memberModels
+    case memoryIsolated
   }
 
   // Omit empty P1 fields so pre-P1 (Android) records stay canonical
@@ -196,6 +200,7 @@ struct SyncGroupPayload: Codable {
     try c.encodeIfPresent(brief, forKey: .brief)
     if !briefAcks.isEmpty { try c.encode(briefAcks, forKey: .briefAcks) }
     if !memberModels.isEmpty { try c.encode(memberModels, forKey: .memberModels) }
+    if memoryIsolated { try c.encode(true, forKey: .memoryIsolated) }
   }
 
   init(
@@ -206,7 +211,7 @@ struct SyncGroupPayload: Codable {
     threadBindings: [GroupThreadBinding] = [],
     protocolSessions: [GroupProtocolSession] = [], protocolTopicEpoch: Int = 0,
     brief: GroupBrief? = nil, briefAcks: [GroupBriefAck] = [],
-    memberModels: [GroupMemberModel] = []
+    memberModels: [GroupMemberModel] = [], memoryIsolated: Bool = false
   ) {
     self.id = id; self.name = name; self.members = members
     self.createdAtMs = createdAtMs; self.sharedContext = sharedContext
@@ -217,6 +222,7 @@ struct SyncGroupPayload: Codable {
     self.protocolTopicEpoch = protocolTopicEpoch
     self.brief = brief; self.briefAcks = briefAcks
     self.memberModels = memberModels
+    self.memoryIsolated = memoryIsolated
   }
 
   init(from decoder: Decoder) throws {
@@ -236,6 +242,7 @@ struct SyncGroupPayload: Codable {
     brief = try? c.decodeIfPresent(GroupBrief.self, forKey: .brief)
     briefAcks = (try? c.decodeIfPresent([GroupBriefAck].self, forKey: .briefAcks)) ?? []
     memberModels = (try? c.decodeIfPresent([GroupMemberModel].self, forKey: .memberModels)) ?? []
+    memoryIsolated = (try? c.decodeIfPresent(Bool.self, forKey: .memoryIsolated)) ?? false
   }
 }
 
@@ -290,6 +297,44 @@ struct SyncDirectChatPayload: Codable {
   var createdAtMs: Int64 = 0
   var updatedAtMs: Int64 = 0
   var model: String?
+  // 1.13.8 (see SyncGroupPayload); omitted when false on encode via
+  // canonical JSON stripping of defaults is NOT assumed — encode
+  // explicitly only when true to keep old records canonical.
+  var memoryIsolated: Bool = false
+
+  enum CodingKeys: String, CodingKey {
+    case id, member, title, createdAtMs, updatedAtMs, model, memoryIsolated
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(member, forKey: .member)
+    try c.encode(title, forKey: .title)
+    try c.encode(createdAtMs, forKey: .createdAtMs)
+    try c.encode(updatedAtMs, forKey: .updatedAtMs)
+    try c.encodeIfPresent(model, forKey: .model)
+    if memoryIsolated { try c.encode(true, forKey: .memoryIsolated) }
+  }
+
+  init(id: String, member: MemberKey, title: String = "",
+       createdAtMs: Int64 = 0, updatedAtMs: Int64 = 0,
+       model: String? = nil, memoryIsolated: Bool = false) {
+    self.id = id; self.member = member; self.title = title
+    self.createdAtMs = createdAtMs; self.updatedAtMs = updatedAtMs
+    self.model = model; self.memoryIsolated = memoryIsolated
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    member = try c.decode(MemberKey.self, forKey: .member)
+    title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+    createdAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .createdAtMs)) ?? 0
+    updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? 0
+    model = try? c.decodeIfPresent(String.self, forKey: .model)
+    memoryIsolated = (try? c.decodeIfPresent(Bool.self, forKey: .memoryIsolated)) ?? false
+  }
 }
 
 struct SyncSettingsPayload: Codable {
@@ -511,25 +556,26 @@ enum SyncEngine {
         model: m.model
       )
     }
-    for g in store.groupChats {
+    for g in store.groupChats where g.syncToOtherDevices {
       let gp = SyncGroupPayload(
         id: g.id, name: g.name, members: g.members, createdAtMs: g.createdAtMs,
         sharedContext: g.sharedContext, sharedSkills: g.sharedSkills,
         memberRoles: g.memberRoles, workflowMode: g.workflowMode,
         maxRelayHops: g.maxRelayHops, threadBindings: g.threadBindings,
         protocolSessions: g.protocolSessions, protocolTopicEpoch: g.protocolTopicEpoch,
-        brief: g.brief, briefAcks: g.briefAcks, memberModels: g.memberModels
+        brief: g.brief, briefAcks: g.briefAcks, memberModels: g.memberModels,
+        memoryIsolated: g.memoryIsolated
       )
       out["group:\(g.id)"] = ("group", encodeJson(gp))
       for m in g.messages {
         out["message:\(g.id):\(m.id)"] = ("message", encodeJson(messagePayload(containerId: g.id, m: m)))
       }
     }
-    for chat in store.directChats {
+    for chat in store.directChats where chat.syncToOtherDevices {
       let dp = SyncDirectChatPayload(
         id: chat.id, member: chat.member, title: chat.title,
         createdAtMs: chat.createdAtMs, updatedAtMs: chat.updatedAtMs,
-        model: chat.model)
+        model: chat.model, memoryIsolated: chat.memoryIsolated)
       out["directChat:\(chat.id)"] = ("directChat", encodeJson(dp))
       for m in chat.messages {
         out["directMessage:\(chat.id):\(m.id)"] =
@@ -570,9 +616,27 @@ enum SyncEngine {
     String(recordId.split(separator: ":", maxSplits: 1).first ?? "unknown")
   }
 
+  /// Record-id prefixes frozen by local-only chats (1.13.8): their
+  /// previously synced records stay as placeholders so turning sync
+  /// off does NOT tombstone (delete) the other device's copy, unless
+  /// the user explicitly chose remoteCopyDeletePending.
+  static func frozenRecordPrefixes(store: MuseStoreFile) -> [String] {
+    var out: [String] = []
+    for g in store.groupChats where !g.syncToOtherDevices && !g.remoteCopyDeletePending {
+      out.append("group:\(g.id)")
+      out.append("message:\(g.id):")
+    }
+    for c in store.directChats where !c.syncToOtherDevices && !c.remoteCopyDeletePending {
+      out.append("directChat:\(c.id)")
+      out.append("directMessage:\(c.id):")
+    }
+    return out
+  }
+
   static func stampLocal(
     payloads: [String: (kind: String, payloadJson: String)],
-    sync: SyncState, nowMs: Int64
+    sync: SyncState, nowMs: Int64,
+    frozenPrefixes: [String] = []
   ) -> (records: [SyncRecord], sync: SyncState) {
     var sync = sync
     var records: [SyncRecord] = []
@@ -595,6 +659,15 @@ enum SyncEngine {
       }
     }
     for (recordId, known) in sync.known where payloads[recordId] == nil {
+      if frozenPrefixes.contains(where: { recordId == $0 || recordId.hasPrefix($0) }) {
+        // Local-only chat: keep the remote copy untouched (placeholder).
+        records.append(SyncRecord(
+          recordId: recordId, kind: kindOf(recordId), syncUpdatedAtMs: known.syncUpdatedAtMs,
+          syncDeviceId: known.syncDeviceId, syncSeq: known.syncSeq,
+          deleted: known.deleted, payloadJson: "", payloadSha256: known.payloadSha256
+        ))
+        continue
+      }
       if recordId.hasPrefix("artifact:") || recordId.hasPrefix("artifactChunk:") {
         // Opt-in bodies: switch off / body unavailable must not delete remotely.
         records.append(SyncRecord(
@@ -653,7 +726,9 @@ enum SyncEngine {
     for recordId in Set(localById.keys).union(remoteById.keys) {
       let l = localById[recordId]
       let r = remoteById[recordId]
-      let localIsPlaceholder = l != nil && (l!.kind == "artifact" || l!.kind == "artifactChunk") && l!.payloadJson.isEmpty && !l!.deleted
+      // Placeholder = frozen local record (artifact bodies, local-only
+      // chats): never pushed, never applied over, remote copy kept.
+      let localIsPlaceholder = l != nil && l!.payloadJson.isEmpty && !l!.deleted
       if l == nil, let r {
         winners[recordId] = r; toApply.append(r)
       } else if r == nil, let l {
@@ -861,7 +936,16 @@ enum SyncEngine {
       }
       return rank(a.kind) < rank(b.kind)
     }
+    // 1.13.8: never apply remote records onto a local-only chat —
+    // its history stays exactly as this device left it.
+    let localOnlyGroupIds = Set(store.groupChats.filter { !$0.syncToOtherDevices }.map(\.id))
+    let localOnlyDirectIds = Set(store.directChats.filter { !$0.syncToOtherDevices }.map(\.id))
     for rec in ordered {
+      let recParts = rec.recordId.split(separator: ":", maxSplits: 2).map(String.init)
+      if (rec.kind == "group" || rec.kind == "message"),
+         recParts.count >= 2, localOnlyGroupIds.contains(recParts[1]) { continue }
+      if (rec.kind == "directChat" || rec.kind == "directMessage"),
+         recParts.count >= 2, localOnlyDirectIds.contains(recParts[1]) { continue }
       switch rec.kind {
       case "account":
         let id = String(rec.recordId.dropFirst("account:".count))
@@ -911,6 +995,9 @@ enum SyncEngine {
             protocolTopicEpoch: p.protocolTopicEpoch
           )
           var mergedWithBrief = merged
+          mergedWithBrief.memoryIsolated = p.memoryIsolated
+          mergedWithBrief.syncToOtherDevices = existing?.syncToOtherDevices ?? true
+          mergedWithBrief.remoteCopyDeletePending = existing?.remoteCopyDeletePending ?? false
           mergedWithBrief.brief = p.brief ?? existing?.brief
           mergedWithBrief.briefAcks = p.briefAcks.isEmpty ? (existing?.briefAcks ?? []) : p.briefAcks
           mergedWithBrief.memberModels = p.memberModels.isEmpty ? (existing?.memberModels ?? []) : p.memberModels
@@ -961,11 +1048,14 @@ enum SyncEngine {
             store.directChats[idx].title = p.title
             store.directChats[idx].updatedAtMs = p.updatedAtMs
             store.directChats[idx].model = p.model ?? store.directChats[idx].model
+            store.directChats[idx].memoryIsolated = p.memoryIsolated
           } else {
-            store.directChats.append(DirectChatRecord(
+            var rec0 = DirectChatRecord(
               id: p.id, member: p.member, title: p.title,
               createdAtMs: p.createdAtMs, updatedAtMs: p.updatedAtMs,
-              model: p.model, messages: []))
+              model: p.model, messages: [])
+            rec0.memoryIsolated = p.memoryIsolated
+            store.directChats.append(rec0)
           }
         }
       case "directMessage":
@@ -1096,7 +1186,9 @@ enum SyncEngine {
     try requireSyncPassphrase(passphrase)
     var sync = ensureDeviceId(store.syncState)
     let payloads = derivePayloads(store: store, artifactsDir: artifactsDir)
-    let (localRecords, stamped) = stampLocal(payloads: payloads, sync: sync, nowMs: nowMs)
+    let (localRecords, stamped) = stampLocal(
+      payloads: payloads, sync: sync, nowMs: nowMs,
+      frozenPrefixes: frozenRecordPrefixes(store: store))
     sync = stamped
     let manifestPath = "\(SYNC_REMOTE_DIR)/\(SYNC_MANIFEST_NAME)"
     var downloaded: Int64 = 0
@@ -1227,11 +1319,12 @@ enum SyncEngine {
     let sync = ensureDeviceId(store.syncState)
     let (records, _) = stampLocal(
       payloads: derivePayloads(store: store, artifactsDir: artifactsDir),
-      sync: sync, nowMs: nowMs()
+      sync: sync, nowMs: nowMs(),
+      frozenPrefixes: frozenRecordPrefixes(store: store)
     )
     let pkg = SyncPackage(
       version: 2, exportedAtMs: nowMs(), deviceId: sync.deviceId,
-      records: records.filter { !(($0.kind == "artifact" || $0.kind == "artifactChunk") && $0.payloadJson.isEmpty) }
+      records: records.filter { !($0.payloadJson.isEmpty && !$0.deleted) }
     )
     let cipher = try SessionCipher(
       passphrase: passphrase, salt: generateRandomBytes(16),
@@ -1258,7 +1351,8 @@ enum SyncEngine {
     var sync = ensureDeviceId(store.syncState)
     let (localRecords, stamped) = stampLocal(
       payloads: derivePayloads(store: store, artifactsDir: artifactsDir),
-      sync: sync, nowMs: nowMs
+      sync: sync, nowMs: nowMs,
+      frozenPrefixes: frozenRecordPrefixes(store: store)
     )
     sync = stamped
     let outcome = merge(local: localRecords, remote: pkg.records, sync: sync, nowMs: nowMs)

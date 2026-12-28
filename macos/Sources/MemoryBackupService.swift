@@ -414,6 +414,11 @@ extension AppController {
       finishMemoryJob(job, error: "确认卡已失效或已被处理，本轮已中断，可重新发起")
       return makeSnapshot()
     }
+    recordApprovalResolution(
+      kind: "memory", containerId: jobId, messageId: "-",
+      approval: approval, member: job.accountAlias,
+      group: job.kind == "restore" ? "记忆恢复" : "记忆备份",
+      decision: decision)
     let sessionId = approval.sessionId ?? approval.conversationId ?? ""
     var args = ["approve-resume", "--account-uuid", job.accountId,
                 "--session-id", sessionId, "--approval-id", approval.approvalId,

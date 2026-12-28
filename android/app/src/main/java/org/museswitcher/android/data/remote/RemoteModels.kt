@@ -295,13 +295,306 @@ data class RemoteConfirmation(
     val summary: String = "",
     val displayHint: String? = null,
     val options: List<RemoteConfirmationOption> = emptyList(),
+    /**
+     * 1.13.9: false for account-page DOM cards (kind=account). They
+     * carry no protocol approvalId, so the phone only displays them
+     * (source-labelled, buttons disabled); the decision must happen
+     * on the Mac account page. Older Macs omit the field -> true.
+     */
+    val canDecideRemotely: Boolean = true,
+    /** group | direct | memory | account_page ("" from older Macs). */
+    val source: String = "",
 )
+
+/** Whether this card may be decided from the phone at all. */
+fun remoteConfirmationCanDecide(card: RemoteConfirmation): Boolean =
+    card.canDecideRemotely && card.kind != "account"
+
+/** Why an account-page card cannot be decided here (shown, not silent). */
+fun accountPageApprovalBlockedMessage(member: String, isEn: Boolean): String =
+    if (isEn) {
+        "Account-page card: display only on the phone, cannot be decided " +
+            "here. Open the \"$member\" account page on the Mac to decide; " +
+            "nothing is auto-approved."
+    } else {
+        "账号页确认卡：手机仅显示、不能代批。请回 Mac 打开「$member」" +
+            "账号页面处理；不会自动批准。"
+    }
+
+/** One already-decided/resolved card (history). Mac records carry
+ *  the result, time and source (mac | phone-relay | phone-lan);
+ *  phone-local records cover manual ignores. [cardId] keys the
+ *  merge: a real Mac result overwrites a manual-ignore entry. */
+data class RemoteApprovalHistory(
+    val cardId: String = "",
+    val member: String = "",
+    val group: String = "",
+    val kind: String = "group",
+    val decisionLabel: String = "",
+    val atMs: Long = 0L,
+    val result: String = "",
+    val summary: String = "",
+    val source: String = "",
+)
+
+/**
+ * Why a card cannot be decided right now, or null when it can.
+ * 1.13.1: the old UI merely disabled the buttons (tap = no reaction)
+ * and swallowed the decide result, so a blocked/failed approval looked
+ * exactly like "点通过不生效". Every blocked path now names itself and
+ * the buttons stay tappable so the reason is shown as a toast.
+ */
+fun approvalBlockedReason(
+    transport: String,
+    connected: Boolean,
+    reconnectAttempt: Int,
+    approvalAllowed: Boolean?,
+    expired: Boolean,
+    isEn: Boolean,
+    // 1.13.5 LAN approval: null = not probed yet (Mac still enforces
+    // and returns a named error), false = this phone is not a bound
+    // device on that Mac, true = LAN E2E session ready.
+    lanApprovalReady: Boolean? = null,
+): String? = when {
+    transport == "lan" && lanApprovalReady == false -> if (isEn) {
+        "LAN approval needs a bound device: on the Mac open 手机互联, " +
+            "tap 添加设备 and pair once via the relay QR; after that LAN " +
+            "direct can approve with end-to-end encryption + device signature. " +
+            "Nothing is auto-approved."
+    } else {
+        "局域网审批需要已绑定设备：请先在 Mac「手机互联」点「添加设备」，用手机扫公网中继配对码完成一次绑定；" +
+            "绑定后局域网直连即可审批（详情与决定端到端加密、设备密钥签名）。确认卡不会自动批准"
+    }
+    !connected -> if (isEn) {
+        "Not connected to the Mac yet" +
+            (if (reconnectAttempt > 0) " (reconnecting, attempt $reconnectAttempt)" else "") +
+            " — the decision was not sent. Wait for reconnect, then tap again."
+    } else {
+        "尚未连上 Mac" +
+            (if (reconnectAttempt > 0) "（自动重连第 $reconnectAttempt 次）" else "") +
+            "，决定未发送。等连接恢复后再点一次；确认卡不会自动批准"
+    }
+    approvalAllowed == false -> if (isEn) {
+        "Remote approval is off on the Mac. On the Mac open MuseMux, tap the phone icon (手机互联 · Muse Relay), then enable 允许已绑定手机审批确认卡 → 开启远程审批."
+    } else {
+        "Mac 未开启手机审批：请在 Mac 打开 MuseMux，点顶部手机图标「手机互联 · Muse Relay」，找到「允许已绑定手机审批确认卡」点「开启远程审批」，再回手机重试"
+    }
+    expired -> if (isEn) {
+        "Remote approval window expired (60 min); handle it on the Mac — timeout never auto-approves."
+    } else {
+        "远程审批窗口已过期（60 分钟），请回 Mac 处理；超时不会自动批准"
+    }
+    else -> null
+}
+
+/** Human waiting duration for a pending card. */
+fun approvalWaitingLabel(sinceMs: Long, nowMs: Long, isEn: Boolean): String {
+    if (sinceMs <= 0L) return if (isEn) "Waiting" else "等待审批"
+    val mins = ((nowMs - sinceMs).coerceAtLeast(0L)) / 60_000L
+    return when {
+        mins < 1 -> if (isEn) "Waiting <1 min" else "已等待不到 1 分钟"
+        mins < 60 -> if (isEn) "Waiting $mins min" else "已等待 $mins 分钟"
+        else -> {
+            val h = mins / 60; val m = mins % 60
+            if (isEn) "Waiting ${h}h ${m}m" else "已等待 $h 小时 $m 分钟"
+        }
+    }
+}
+
+/** Map Mac RPC error codes to actionable Chinese/English text. */
+fun remoteRpcErrorMessage(error: String?): String {
+    if (error.isNullOrBlank()) return "Mac 返回了未知错误"
+    val code = error.substringBefore(':').trim()
+    val detail = error.substringAfter(':', "").trim()
+    val base = when (code) {
+        "method_not_allowed" -> "该操作不允许远程执行"
+        "invalid_params" -> "参数不合法"
+        "not_found" -> "目标不存在（确认卡可能已被处理或失效，请下拉刷新）"
+        "rate_limited" -> "请求过于频繁，请稍后再试"
+        "host_busy" -> "Mac 正忙（该卡可能正在处理），请稍候刷新"
+        "internal" -> "Mac 内部错误"
+        "account_page_only" ->
+            "账号页确认卡不能手机代批，请回 Mac 打开该账号页面处理；不会自动批准"
+        "approval_not_allowed" ->
+            "Mac 未开启手机审批：Mac 顶部手机图标「手机互联 · Muse Relay」→「允许已绑定手机审批确认卡」→「开启远程审批」"
+        "bad_signature" -> "审批签名校验失败（设备身份与 Mac 登记不一致），已拒绝；请在 Mac 核对绑定设备，必要时重新配对"
+        "card_expired" -> "确认卡已超过远程审批时限（60 分钟），请回 Mac 处理；超时不会自动批准"
+        "clock_skew" -> "手机与 Mac 系统时间偏差超过 90 秒，请校准两边时间后重试"
+        "device_revoked" -> "本机绑定已被 Mac 撤销或未登记，请重新配对"
+        "replay_detected" -> "审批决定被判定为重放（nonce/帧序号已使用），已拒绝；请下拉刷新后重新点选"
+        "lan_session_expired" -> "局域网审批加密会话已过期，正在重新握手，请稍后再点一次"
+        else -> code
+    }
+    return if (detail.isNotEmpty() && !base.contains(detail.take(12))) {
+        "$base（$detail）"
+    } else {
+        base
+    }
+}
 
 fun remoteConfirmationKindLabel(kind: String, isEn: Boolean): String = when (kind) {
     "direct" -> if (isEn) "Direct chat" else "单聊"
     "memory" -> if (isEn) "Memory backup" else "记忆备份"
+    "account" -> if (isEn) "Account page" else "账号页面"
     else -> if (isEn) "Group dispatch" else "群聊派活"
 }
+
+
+// ---- approval sync / history merge (1.13.5) --------------------------------
+// Mac is the source of truth for pending cards. On every refresh
+// (reconnect, pull-to-refresh, 15s poll, push event) the phone
+// reconciles by pending-set difference: cards the Mac no longer
+// lists as pending, cards past the remote window, and cards with a
+// Mac history record all leave 待审批 and land in 已审批/历史 with
+// result/time/source. Manually ignored cards stay out until a real
+// Mac result for the same cardId overwrites the ignore entry.
+
+/** History priority when several records share a cardId. */
+fun approvalHistoryRank(result: String): Int = when (result) {
+    "resumed", "waiting_again", "error", "accepted" -> 4
+    "expired" -> 3
+    "manual_ignored" -> 2
+    else -> 1 // resolved / unknown
+}
+
+/**
+ * Merge Mac + phone-local history, deduped by cardId (blank cardIds
+ * from pre-1.13.5 Mac audits are kept as-is). A real decision beats
+ * expired beats manual-ignore; newest wins ties. Sorted newest
+ * first, capped.
+ */
+fun mergeApprovalHistory(
+    macHistory: List<RemoteApprovalHistory>,
+    localHistory: List<RemoteApprovalHistory>,
+    cap: Int = 50,
+): List<RemoteApprovalHistory> {
+    val byCard = LinkedHashMap<String, RemoteApprovalHistory>()
+    val unkeyed = mutableListOf<RemoteApprovalHistory>()
+    for (entry in macHistory + localHistory) {
+        if (entry.cardId.isBlank()) {
+            unkeyed.add(entry)
+            continue
+        }
+        val prior = byCard[entry.cardId]
+        if (prior == null ||
+            approvalHistoryRank(entry.result) > approvalHistoryRank(prior.result) ||
+            (approvalHistoryRank(entry.result) == approvalHistoryRank(prior.result) &&
+                entry.atMs > prior.atMs)
+        ) {
+            byCard[entry.cardId] = entry
+        }
+    }
+    return (byCard.values + unkeyed)
+        .sortedByDescending { it.atMs }
+        .take(cap)
+}
+
+data class ConfirmationReconcileResult(
+    /** Cards still shown in 待审批. */
+    val visiblePending: List<RemoteConfirmation>,
+    /** Merged history (Mac + local + synthesized expiries). */
+    val history: List<RemoteApprovalHistory>,
+    /** Card ids that left the pending set in this reconcile. */
+    val resolvedCardIds: List<String>,
+    /** Ignored ids that can be pruned (Mac real result arrived). */
+    val prunedIgnoredIds: List<String>,
+)
+
+/**
+ * Reconcile one Mac confirmations payload against local state.
+ * [previousPending] is what the phone showed before this refresh;
+ * cards that disappeared without a Mac history record are filed as
+ * 已处理 (source Mac) so no ghost pending card is ever just dropped.
+ */
+fun reconcileConfirmations(
+    macPending: List<RemoteConfirmation>,
+    macHistory: List<RemoteApprovalHistory>,
+    localHistory: List<RemoteApprovalHistory>,
+    ignoredIds: Set<String>,
+    previousPending: List<RemoteConfirmation>,
+    nowMs: Long,
+): ConfirmationReconcileResult {
+    val macHistoryByCard = macHistory
+        .filter { it.cardId.isNotBlank() }
+        .associateBy { it.cardId }
+    val decidedCardIds = macHistoryByCard
+        .filterValues { approvalHistoryRank(it.result) >= 4 }
+        .keys
+    val visible = mutableListOf<RemoteConfirmation>()
+    val synthesized = mutableListOf<RemoteApprovalHistory>()
+    for (card in macPending) {
+        val expired = card.expired ||
+            (card.expiresAtMs > 0 && nowMs > card.expiresAtMs)
+        when {
+            card.cardId in decidedCardIds -> Unit // Mac already decided
+            card.cardId in ignoredIds -> Unit // manually ignored here
+            expired -> {
+                if (card.cardId !in macHistoryByCard) {
+                    synthesized.add(
+                        RemoteApprovalHistory(
+                            cardId = card.cardId,
+                            member = card.member,
+                            group = card.group,
+                            kind = card.kind,
+                            decisionLabel = "已过期",
+                            atMs = if (card.expiresAtMs > 0) {
+                                card.expiresAtMs
+                            } else {
+                                nowMs
+                            },
+                            result = "expired",
+                            summary = card.summary,
+                            source = "mac",
+                        ),
+                    )
+                }
+            }
+            else -> visible.add(card)
+        }
+    }
+    val visibleIds = visible.map { it.cardId }.toSet()
+    val macPendingIds = macPending.map { it.cardId }.toSet()
+    // Ghost cleanup: previously shown, now gone from the Mac pending
+    // set, and no history record explains it -> file as 已处理.
+    for (card in previousPending) {
+        if (card.cardId in visibleIds || card.cardId in macPendingIds) continue
+        if (card.cardId in macHistoryByCard || card.cardId in ignoredIds) continue
+        if (localHistory.any { it.cardId == card.cardId }) continue
+        synthesized.add(
+            RemoteApprovalHistory(
+                cardId = card.cardId,
+                member = card.member,
+                group = card.group,
+                kind = card.kind,
+                decisionLabel = "已处理",
+                atMs = nowMs,
+                result = "resolved",
+                summary = card.summary,
+                source = "mac",
+            ),
+        )
+    }
+    val resolved = previousPending
+        .map { it.cardId }
+        .filter { it !in visibleIds }
+    return ConfirmationReconcileResult(
+        visiblePending = visible,
+        history = mergeApprovalHistory(macHistory, localHistory + synthesized),
+        resolvedCardIds = resolved,
+        prunedIgnoredIds = ignoredIds.filter { it in decidedCardIds },
+    )
+}
+
+/** Source label for a history entry (Mac / 手机 / 手动忽略). */
+fun approvalHistorySourceLabel(source: String, result: String, isEn: Boolean): String =
+    when {
+        result == "manual_ignored" || source == "manual" ->
+            if (isEn) "Ignored on phone" else "手动忽略"
+        source == "mac" -> if (isEn) "Mac" else "Mac 端"
+        source == "phone-lan" -> if (isEn) "Phone · LAN" else "手机 · 局域网"
+        source == "phone-relay" -> if (isEn) "Phone · relay" else "手机 · 中继"
+        else -> if (isEn) "Phone" else "手机"
+    }
 
 data class RemoteHostInfo(
     val hostName: String = "",
@@ -367,6 +660,7 @@ data class RemoteGroupChat(
     val messageCount: Int = 0,
     val lastPreview: String = "",
     val workflowMode: String = "",
+    val memoryIsolated: Boolean = false,
 )
 
 data class RemoteGroupFile(
@@ -395,6 +689,7 @@ data class RemoteGroupDetail(
     val memberNames: List<String> = emptyList(),
     /** Mac group workflow: parallel / commander / review / a2a_relay. */
     val workflowMode: String = "parallel",
+    val memoryIsolated: Boolean = false,
     val messages: List<RemoteGroupMessage> = emptyList(),
     val loading: Boolean = false,
     val error: String? = null,
@@ -409,7 +704,7 @@ data class RemoteGroupDetail(
 
 /**
  * Leading "@成员名 " in a group message targets that member only.
- * Longest member name wins so "@小一号" never matches member "小一".
+ * Longest member name wins so "@成员甲号" never matches member "成员甲".
  * Returns null for whole-group sends.
  */
 fun remoteGroupTarget(text: String, memberNames: List<String>): String? {
@@ -570,4 +865,149 @@ fun remoteGroupTargets(text: String, memberNames: List<String>): GroupTargets {
         }
     }
     return GroupTargets(mentionAll = mentionAll, memberNames = found)
+}
+
+/**
+ * Batch A group creation: members are picked explicitly on the phone.
+ * Trims, drops blanks and dedupes; the caller must reject an empty
+ * result (至少 1 位） instead of letting the Mac default to everyone.
+ */
+fun normalizePickedGroupMembers(members: List<String>): List<String> =
+    members.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+// ---------------------------------------------------------------------------
+// 1.13.9 remote attachments (phone -> Mac). Limits mirror the Mac
+// RemoteAttachmentCore exactly; the Mac re-validates everything, so
+// these client checks exist for fast, clear rejection before upload.
+// ---------------------------------------------------------------------------
+
+object RemoteAttachmentLimits {
+    const val MAX_COUNT = 4
+    const val MAX_SINGLE_BYTES = 10L * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 16L * 1024 * 1024
+    const val CHUNK_BYTES = 192 * 1024
+    /** Images larger than this (or wider than 2048px) are compressed
+     *  when the 大图压缩 toggle is on. */
+    const val COMPRESS_THRESHOLD_BYTES = 1536L * 1024
+    const val COMPRESS_MAX_DIMENSION = 2048
+}
+
+/** Extension -> canonical MIME allowlist (mirror of Mac). */
+val REMOTE_ATTACHMENT_TYPES: Map<String, String> = mapOf(
+    "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg",
+    "webp" to "image/webp", "gif" to "image/gif",
+    "pdf" to "application/pdf", "txt" to "text/plain",
+    "md" to "text/markdown", "json" to "application/json",
+    "csv" to "text/csv", "zip" to "application/zip",
+    "mp4" to "video/mp4", "mov" to "video/quicktime",
+    "webm" to "video/webm", "m4v" to "video/x-m4v",
+    "mp3" to "audio/mpeg", "wav" to "audio/wav", "m4a" to "audio/mp4",
+    "doc" to "application/msword",
+    "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls" to "application/vnd.ms-excel",
+    "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt" to "application/vnd.ms-powerpoint",
+    "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+)
+
+fun remoteAttachmentExtension(name: String): String =
+    name.substringAfterLast('.', "").lowercase()
+
+fun remoteAttachmentMime(name: String): String? =
+    REMOTE_ATTACHMENT_TYPES[remoteAttachmentExtension(name)]
+
+fun remoteAttachmentKind(mimeType: String): String = when {
+    mimeType.startsWith("image/") -> "image"
+    mimeType.startsWith("video/") -> "video"
+    else -> "file"
+}
+
+/** User-facing rejection reason, or null when the file may be added. */
+fun remoteAttachmentRejection(
+    name: String,
+    sizeBytes: Long,
+    existingCount: Int,
+    existingTotalBytes: Long,
+    isEn: Boolean = false,
+): String? {
+    if (existingCount >= RemoteAttachmentLimits.MAX_COUNT) {
+        return if (isEn) "Max ${RemoteAttachmentLimits.MAX_COUNT} attachments per message"
+        else "单条消息最多附带 ${RemoteAttachmentLimits.MAX_COUNT} 个附件"
+    }
+    if (remoteAttachmentMime(name) == null) {
+        return if (isEn) {
+            "Unsupported type (.${remoteAttachmentExtension(name)}): images, PDF, " +
+                "text, Office docs, zip and common audio/video only"
+        } else {
+            "不支持的附件类型（.${remoteAttachmentExtension(name)}）：仅支持图片、PDF、" +
+                "文本、Office 文档、zip、常见音视频；可执行文件/脚本/安装包一律拒绝"
+        }
+    }
+    if (sizeBytes <= 0) {
+        return if (isEn) "File is empty: $name" else "所选文件为空：$name"
+    }
+    if (sizeBytes > RemoteAttachmentLimits.MAX_SINGLE_BYTES) {
+        return if (isEn) {
+            "Over the 10MB per-file limit: $name (enable image compression for large photos)"
+        } else {
+            "附件超过单文件 10MB 上限：$name（大图可开启「大图压缩」后重试）"
+        }
+    }
+    if (existingTotalBytes + sizeBytes > RemoteAttachmentLimits.MAX_TOTAL_BYTES) {
+        return if (isEn) "Attachments exceed the 16MB total limit"
+        else "附件总大小超过 16MB 上限，请减少数量或压缩大图"
+    }
+    return null
+}
+
+fun remoteAttachmentChunkCount(sizeBytes: Long): Int =
+    if (sizeBytes <= 0) 0
+    else ((sizeBytes + RemoteAttachmentLimits.CHUNK_BYTES - 1) /
+        RemoteAttachmentLimits.CHUNK_BYTES).toInt()
+
+/** Whether an image should be compressed under the toggle. GIFs keep
+ *  their animation; already-small images pass through untouched. */
+fun remoteImageNeedsCompression(
+    name: String,
+    sizeBytes: Long,
+    width: Int,
+    height: Int,
+    compressEnabled: Boolean,
+): Boolean {
+    if (!compressEnabled) return false
+    if (remoteAttachmentExtension(name) == "gif") return false
+    if (remoteAttachmentMime(name)?.startsWith("image/") != true) return false
+    return sizeBytes > RemoteAttachmentLimits.COMPRESS_THRESHOLD_BYTES ||
+        maxOf(width, height) > RemoteAttachmentLimits.COMPRESS_MAX_DIMENSION
+}
+
+/**
+ * One prepared attachment draft: bytes already copied (and possibly
+ * compressed) into app-private cache, ready for chunked upload.
+ * [uploadId] and the composer's clientRequestId stay stable across
+ * retries so the Mac can dedupe chunks and the final send.
+ */
+data class RemoteAttachmentDraft(
+    val uploadId: String,
+    val name: String,
+    val mimeType: String,
+    val kind: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val localPath: String,
+    val originalSizeBytes: Long = sizeBytes,
+    val compressed: Boolean = false,
+)
+
+/** Upload progress for the composer tray. */
+data class RemoteAttachmentProgress(
+    val fileIndex: Int,
+    val fileCount: Int,
+    val fileName: String,
+    val sentBytes: Long,
+    val totalBytes: Long,
+) {
+    val fraction: Float
+        get() = if (totalBytes <= 0) 0f
+        else (sentBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
 }

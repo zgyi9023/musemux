@@ -642,6 +642,11 @@ extension AppController {
     // --remote-selftest, which must run on a throwaway data dir; a
     // normal launch can never take this branch.
     if remoteSelfTestAutoConfirm, approval.provider == "musemux-selftest" {
+      recordApprovalResolution(
+        kind: "group", containerId: groupId, messageId: msgId,
+        approval: approval,
+        member: store.groupChats[gIdx].messages[mIdx].senderName,
+        group: store.groupChats[gIdx].name, decision: decision)
       let approved = decision != "deny" && decision != "reject"
       updateMsg(groupId: groupId, msgId: msgId,
                 status: approved ? "done" : "error",
@@ -669,6 +674,11 @@ extension AppController {
       return persistAndEmit()
     }
 
+    recordApprovalResolution(
+      kind: "group", containerId: groupId, messageId: msgId,
+      approval: approval,
+      member: store.groupChats[gIdx].messages[mIdx].senderName,
+      group: store.groupChats[gIdx].name, decision: decision)
     updateMsg(groupId: groupId, msgId: msgId, status: "streaming", error: .some(nil), channel: "protocol", persist: true)
     let mediaDir = userDataDir.appendingPathComponent("protocol-media-\(msgId)", isDirectory: true)
     try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)

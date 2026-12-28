@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
@@ -114,6 +115,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.museswitcher.android.R
+import org.museswitcher.android.data.appendVoiceText
 import org.museswitcher.android.data.RemotePairingRecord
 import org.museswitcher.android.data.remote.GROUP_WORKFLOW_MODES
 import org.museswitcher.android.data.remote.ScannedPairing
@@ -143,11 +145,13 @@ import org.museswitcher.android.ui.theme.AtelierWarn
  */
 @Composable
 fun RemoteHomeScreen(
+    imeVisible: Boolean = false,
     snackbarHostState: SnackbarHostState,
     controller: RemoteController,
     pairing: RemotePairingRecord?,
     isEn: Boolean,
     onOpenRemoteSettings: (focusApprovals: Boolean) -> Unit,
+    onOpenApprovals: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenLocalMode: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -453,6 +457,16 @@ fun RemoteHomeScreen(
                                                 "远程主机${hostName?.let { " · $it" } ?: ""} · 离线",
                                                 "Remote host${hostName?.let { " · $it" } ?: ""} · Offline",
                                             )
+                                        ui.phase == RemotePhase.RECONNECTING ->
+                                            AppLang.bi(
+                                                isEn,
+                                                "远程主机 · 已断开，自动重连第 " +
+                                                    "${ui.reconnectAttempt} 次" +
+                                                    (ui.statusMessage?.let { "（$it）" }
+                                                        ?: ""),
+                                                "Remote host · reconnecting " +
+                                                    "(attempt ${ui.reconnectAttempt})",
+                                            )
                                         else -> AppLang.bi(
                                             isEn,
                                             "远程主机 · 连接中…",
@@ -562,7 +576,7 @@ fun RemoteHomeScreen(
                         OutlinedButton(
                             onClick = {
                                 scope.launch { drawerState.close() }
-                                onOpenRemoteSettings(ui.confirmations.isNotEmpty())
+                                onOpenApprovals()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -581,13 +595,29 @@ fun RemoteHomeScreen(
                                 if (ui.confirmations.isNotEmpty()) {
                                     AppLang.bi(
                                         isEn,
-                                        "待审批确认卡 (${ui.confirmations.size})",
-                                        "Approvals (${ui.confirmations.size})",
+                                        "审批 · 待批 ${ui.confirmations.size}",
+                                        "Approvals · ${ui.confirmations.size} pending",
                                     )
                                 } else {
-                                    AppLang.bi(isEn, "审批与保活", "Approvals & keep-alive")
+                                    AppLang.bi(isEn, "审批", "Approvals")
                                 },
                             )
+                            if (ui.confirmations.isNotEmpty()) {
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(AtelierDanger)
+                                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                                ) {
+                                    Text(
+                                        text = ui.confirmations.size.toString(),
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
                         }
                         Spacer(Modifier.height(12.dp))
                         HorizontalDivider()
@@ -834,7 +864,7 @@ fun RemoteHomeScreen(
                             if (ui.confirmations.isNotEmpty()) {
                                 Box {
                                     IconButton(
-                                        onClick = { onOpenRemoteSettings(true) },
+                                        onClick = { onOpenApprovals() },
                                         modifier = Modifier.size(34.dp),
                                     ) {
                                         Icon(
@@ -990,16 +1020,18 @@ fun RemoteHomeScreen(
                                                 Text(
                                                     AppLang.bi(
                                                         isEn,
-                                                        "审批与保活",
-                                                        "Approvals & keep-alive",
+                                                        if (ui.confirmations.isNotEmpty()) {
+                                                            "审批（待批 ${ui.confirmations.size}）"
+                                                        } else {
+                                                            "审批"
+                                                        },
+                                                        "Approvals",
                                                     ),
                                                 )
                                             },
                                             onClick = {
                                                 moreExpanded = false
-                                                onOpenRemoteSettings(
-                                                    ui.confirmations.isNotEmpty(),
-                                                )
+                                                onOpenApprovals()
                                             },
                                         )
                                         DropdownMenuItem(
@@ -1262,25 +1294,27 @@ fun RemoteHomeScreen(
                         onRetry = { controller.retry() },
                     )
                     ui.selectedGroupId != null -> GroupDetailView(
+                        imeVisible = imeVisible,
                         controller = controller,
                         isEn = isEn,
                         onBackToList = {
                             controller.closeGroup()
                             showGroups = true
                         },
-                        onOpenApprovals = { onOpenRemoteSettings(true) },
+                        onOpenApprovals = onOpenApprovals,
                         onPreviewImage = { previewImage = it },
                         onShowMessage = onShowMessage,
                     )
                     showGroups -> GroupListView(
                         groups = ui.groupChats,
+                        accounts = ui.accounts,
                         connected = connected,
                         isEn = isEn,
                         onOpenGroup = { controller.openGroup(it) },
-                        onCreateGroup = { name ->
+                        onCreateGroup = { name, members ->
                             scope.launch {
                                 runCatching {
-                                    controller.createGroup(name, emptyList())
+                                    controller.createGroup(name, members)
                                 }.onSuccess { onShowMessage(it) }
                                     .onFailure {
                                         onShowMessage(it.message ?: "建群失败")
@@ -1301,10 +1335,11 @@ fun RemoteHomeScreen(
                         },
                     )
                     else -> ChatView(
+                        imeVisible = imeVisible,
                         controller = controller,
                         account = activeAccount,
                         isEn = isEn,
-                        onOpenApprovals = { onOpenRemoteSettings(true) },
+                        onOpenApprovals = onOpenApprovals,
                         onPreviewImage = { previewImage = it },
                     )
                 }
@@ -1344,8 +1379,8 @@ private fun WelcomeRemoteView(
                 isEn,
                 "绑定你的 Mac 后，手机就是原版 Switcher 的样子：账号、额度、单聊、群聊全部与电脑实时同步，" +
                     "不用在手机上逐个登录。两种连接：公网加密中继（外出可用，确认卡可在手机审批、需 Mac 开启、绝不自动批准）" +
-                    "或局域网直连（同一 Wi-Fi / Tailscale 扫码即连）。",
-                "Pair your Mac and this phone becomes the original Switcher: accounts, quota, chats and groups sync live — no per-account phone login. Two transports: encrypted relay (works anywhere; approvals here need Mac opt-in, never automatic) or LAN direct (same Wi-Fi / Tailscale QR).",
+                    "或局域网直连（同一 Wi-Fi / Tailscale 扫码即连，已绑定设备同样可审批，详情与决定端到端加密）。",
+                "Pair your Mac and this phone becomes the original Switcher: accounts, quota, chats and groups sync live — no per-account phone login. Two transports: encrypted relay (works anywhere; approvals here need Mac opt-in, never automatic) or LAN direct (same Wi-Fi / Tailscale QR; bound devices can approve there too, E2E-encrypted).",
             ),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1689,6 +1724,7 @@ private fun RemoteAvatar(
 
 @Composable
 private fun ChatView(
+    imeVisible: Boolean = false,
     controller: RemoteController,
     account: RemoteAccount,
     isEn: Boolean,
@@ -1704,6 +1740,7 @@ private fun ChatView(
             listState.animateScrollToItem(messages.size - 1)
         }
     }
+    ScrollToLatestOnIme(listState, messages.size, imeVisible)
     Column(modifier = Modifier.fillMaxSize()) {
         if (chat != null && (chat.title.isNotBlank() && chat.title != "Muse")) {
             Text(
@@ -1947,9 +1984,22 @@ private fun ChatComposer(
     ) { mutableStateOf(TextFieldValue("")) }
     val ui by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
+    val attachmentState = rememberRemoteAttachmentDraftState(account.id)
     ComposerBar(
         value = value,
         onValueChange = { value = it },
+        canSendEmptyText = !attachmentState.isEmpty,
+        header = {
+            RemoteAttachmentTray(
+                state = attachmentState,
+                isEn = isEn,
+                enabled = connected && !ui.sendingChat,
+                onShowMessage = onShowMessage,
+                onRemoveDraft = { draft ->
+                    scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
+                },
+            )
+        },
         placeholder = if (connected) {
             AppLang.bi(
                 isEn,
@@ -1964,13 +2014,27 @@ private fun ChatComposer(
         isEn = isEn,
         onSend = {
             val toSend = value.text
+            val drafts = attachmentState.drafts
             value = TextFieldValue("")
             scope.launch {
-                runCatching { controller.sendChat(toSend) }
-                    .onFailure {
-                        value = TextFieldValue(toSend, TextRange(toSend.length))
-                        onShowMessage(it.message ?: "发送失败")
-                    }
+                runCatching {
+                    controller.sendChat(
+                        toSend,
+                        attachments = drafts,
+                        clientRequestId = attachmentState.clientRequestId,
+                        onProgress = { attachmentState.progress = it },
+                    )
+                }.onSuccess {
+                    attachmentState.clearAfterSuccess()
+                }.onFailure {
+                    value = TextFieldValue(toSend, TextRange(toSend.length))
+                    onShowMessage(
+                        (it.message ?: "发送失败") +
+                            if (drafts.isEmpty()) ""
+                            else "（附件草稿已保留，点发送重试，不会重复发送）",
+                    )
+                }
+                attachmentState.progress = null
             }
         },
     )
@@ -1988,6 +2052,7 @@ private fun GroupComposer(
         ui.selectedGroupId, stateSaver = TextFieldValue.Saver,
     ) { mutableStateOf(TextFieldValue("")) }
     val scope = rememberCoroutineScope()
+    val attachmentState = rememberRemoteAttachmentDraftState(ui.selectedGroupId)
     val focusRequester = remember { FocusRequester() }
     val members = ui.groupDetail?.memberNames ?: emptyList()
     val workflowMode = normalizeGroupWorkflow(ui.groupDetail?.workflowMode)
@@ -2025,8 +2090,18 @@ private fun GroupComposer(
         enabled = connected && !ui.sendingGroup,
         sending = ui.sendingGroup,
         isEn = isEn,
+        canSendEmptyText = !attachmentState.isEmpty,
         focusRequester = focusRequester,
         header = {
+            RemoteAttachmentTray(
+                state = attachmentState,
+                isEn = isEn,
+                enabled = connected && !ui.sendingGroup,
+                onShowMessage = onShowMessage,
+                onRemoveDraft = { draft ->
+                    scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
+                },
+            )
             if (mention != null && members.isNotEmpty()) {
                 MentionPickerPanel(
                     query = mention.query,
@@ -2060,14 +2135,28 @@ private fun GroupComposer(
         },
         onSend = {
             val toSend = value.text
+            val drafts = attachmentState.drafts
             value = TextFieldValue("")
             scope.launch {
-                runCatching { controller.sendGroup(toSend, workflowMode) }
-                    .onSuccess { onShowMessage(it) }
-                    .onFailure {
-                        value = TextFieldValue(toSend, TextRange(toSend.length))
-                        onShowMessage(it.message ?: "发送失败")
-                    }
+                runCatching {
+                    controller.sendGroup(
+                        toSend, workflowMode,
+                        attachments = drafts,
+                        clientRequestId = attachmentState.clientRequestId,
+                        onProgress = { attachmentState.progress = it },
+                    )
+                }.onSuccess {
+                    attachmentState.clearAfterSuccess()
+                    onShowMessage(it)
+                }.onFailure {
+                    value = TextFieldValue(toSend, TextRange(toSend.length))
+                    onShowMessage(
+                        (it.message ?: "发送失败") +
+                            if (drafts.isEmpty()) ""
+                            else "（附件草稿已保留，点发送重试，不会重复发送）",
+                    )
+                }
+                attachmentState.progress = null
             }
         },
     )
@@ -2226,6 +2315,7 @@ private fun ComposerBar(
     enabled: Boolean,
     sending: Boolean,
     isEn: Boolean,
+    canSendEmptyText: Boolean = false,
     focusRequester: FocusRequester? = null,
     header: @Composable () -> Unit = {},
     onSend: () -> Unit,
@@ -2264,9 +2354,23 @@ private fun ComposerBar(
                             },
                         ),
                 )
+                VoiceInputButton(
+                    isEn = isEn,
+                    enabled = enabled,
+                    onText = { spoken ->
+                        val merged = appendVoiceText(value.text, spoken)
+                        onValueChange(
+                            TextFieldValue(
+                                text = merged,
+                                selection = TextRange(merged.length),
+                            ),
+                        )
+                    },
+                )
                 Button(
                     onClick = onSend,
-                    enabled = enabled && value.text.isNotBlank(),
+                    enabled = enabled &&
+                        (value.text.isNotBlank() || canSendEmptyText),
                     shape = CircleShape,
                     modifier = Modifier.size(48.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
@@ -2293,24 +2397,26 @@ private fun ComposerBar(
 @Composable
 private fun GroupListView(
     groups: List<RemoteGroupChat>,
+    accounts: List<RemoteAccount>,
     connected: Boolean,
     isEn: Boolean,
     onOpenGroup: (String) -> Unit,
-    onCreateGroup: (String) -> Unit,
+    onCreateGroup: (String, List<String>) -> Unit,
 ) {
     var showCreate by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
+    var pickedMembers by remember { mutableStateOf<Set<String>>(emptySet()) }
     if (showCreate) {
         AlertDialog(
             onDismissRequest = { showCreate = false },
             title = { Text(AppLang.bi(isEn, "新建群聊", "New group")) },
             text = {
-                Column {
+                Column(modifier = Modifier.heightIn(max = 460.dp)) {
                     Text(
                         AppLang.bi(
                             isEn,
-                            "将在 Mac 上建群，默认包含全部账号；成员可在 Mac 上调整。",
-                            "Creates the group on the Mac with all accounts; adjust members on the Mac.",
+                            "将在 Mac 上建群，勾选要加入的账号（至少 1 位），创建后直接进入群聊。",
+                            "Creates the group on the Mac; pick at least one account, then the group opens.",
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2318,21 +2424,90 @@ private fun GroupListView(
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = newName,
-                        onValueChange = { newName = it },
-                        label = { Text(AppLang.bi(isEn, "群名", "Group name")) },
+                        onValueChange = { if (it.length <= 32) newName = it },
+                        label = { Text(AppLang.bi(isEn, "群名（≤32 字）", "Group name")) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        AppLang.bi(
+                            isEn,
+                            "选择群成员（已选 ${pickedMembers.size} 位）",
+                            "Members (${pickedMembers.size} selected)",
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (accounts.isEmpty()) {
+                        Text(
+                            AppLang.bi(
+                                isEn,
+                                "Mac 尚未返回账号列表，连接后重试。",
+                                "No accounts from the Mac yet — retry after connecting.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        accounts.forEach { account ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        pickedMembers =
+                                            if (account.alias in pickedMembers) {
+                                                pickedMembers - account.alias
+                                            } else {
+                                                pickedMembers + account.alias
+                                            }
+                                    }
+                                    .padding(vertical = 2.dp),
+                            ) {
+                                Checkbox(
+                                    checked = account.alias in pickedMembers,
+                                    onCheckedChange = { checked ->
+                                        pickedMembers = if (checked) {
+                                            pickedMembers + account.alias
+                                        } else {
+                                            pickedMembers - account.alias
+                                        }
+                                    },
+                                )
+                                Column {
+                                    Text(
+                                        account.alias,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    if (account.authState.isNotBlank()) {
+                                        Text(
+                                            account.authState,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme
+                                                .onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showCreate = false
-                        onCreateGroup(newName.trim())
+                        onCreateGroup(newName.trim(), pickedMembers.toList())
                         newName = ""
+                        pickedMembers = emptySet()
                     },
-                    enabled = newName.isNotBlank(),
+                    enabled = newName.isNotBlank() && pickedMembers.isNotEmpty(),
                 ) { Text(AppLang.bi(isEn, "创建", "Create")) }
             },
             dismissButton = {
@@ -2450,6 +2625,7 @@ private fun GroupListView(
                                                 ),
                                                 isEn,
                                             ),
+                                        isolationLabel(isEn, true, group.memoryIsolated),
                                         group.memberNames.takeIf { it.isNotEmpty() }
                                             ?.joinToString("、"),
                                         AppLang.bi(
@@ -2568,6 +2744,7 @@ private fun GroupWorkflowBar(
 
 @Composable
 private fun GroupDetailView(
+    imeVisible: Boolean = false,
     controller: RemoteController,
     isEn: Boolean,
     onBackToList: () -> Unit,
@@ -2585,6 +2762,7 @@ private fun GroupDetailView(
             listState.animateScrollToItem(messages.size - 1)
         }
     }
+    ScrollToLatestOnIme(listState, messages.size, imeVisible)
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -2637,6 +2815,32 @@ private fun GroupDetailView(
                 isEn = isEn,
                 onShowMessage = onShowMessage,
             )
+            val isoScope = rememberCoroutineScope()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                IsolationToggles(
+                    isEn = isEn,
+                    sync = true,
+                    isolated = detail.memoryIsolated,
+                    onChange = { sync, isolated, deleteRemote ->
+                        isoScope.launch {
+                            runCatching {
+                                controller.setChatIsolation(
+                                    sync, isolated, deleteRemote,
+                                )
+                            }.onSuccess { onShowMessage(it) }
+                                .onFailure {
+                                    onShowMessage(
+                                        it.message ?: "对话隔离设置失败",
+                                    )
+                                }
+                        }
+                    },
+                )
+            }
             HorizontalDivider(thickness = 0.5.dp)
         }
         when {

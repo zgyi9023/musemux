@@ -48,6 +48,23 @@ final class RelayService: @unchecked Sendable {
   private var lastPathSignature: String = ""
   private var config = RelayConfig()
   private var state = RelayState.idle()
+  // Non-blocking mirrors for main-thread readers. The relay queue can
+  // block for as long as a Keychain prompt waits for the user (ad-hoc
+  // signature changes re-prompt for the host identity); queue.sync
+  // from the 2s bound-event tick then froze the whole UI + dispatch
+  // API. Getters return the mirror and refresh it asynchronously.
+  private let cacheLock = NSLock()
+  private var cachedState = RelayState.idle()
+  private var cachedHasBoundSessions = false
+  private var cachedRemoteConnected = false
+
+  private func refreshCacheLocked() {
+    cacheLock.lock()
+    cachedState = state
+    cachedHasBoundSessions = !boundSessions.isEmpty
+    cachedRemoteConnected = state.remoteConnected && wsTask != nil
+    cacheLock.unlock()
+  }
   private let rpcHandler: RpcHandler
   private let onStateChange: StateChangeHandler
   private let onBoundDeviceEvent: BoundDeviceEventHandler
@@ -64,6 +81,44 @@ final class RelayService: @unchecked Sendable {
   private var wsDisconnectHandledGen: Int = -1
   private var isSystemSleeping: Bool = false
   private var wsUsingLegacyV1Worker: Bool = false
+  private var wsReconnectAttempt: Int = 0
+  private var wsConnectedLoggedGen: Int = -1
+  private let relayLogLock = NSLock()
+
+  /// Append-only relay diagnostic log (structural only: event, reason,
+  /// attempt — never URLs, tokens, room ids or frame content). Before
+  /// 1.13.1 the Mac kept no relay log at all, so reconnect frequency
+  /// and causes were undiagnosable after the fact.
+  private func relayLog(_ line: String) {
+    relayLogLock.lock(); defer { relayLogLock.unlock() }
+    let dir: URL
+    if let override = ProcessInfo.processInfo
+      .environment["MUSE_SWITCHER_DATA_DIR"], !override.isEmpty {
+      dir = URL(fileURLWithPath: override, isDirectory: true)
+    } else {
+      dir = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask).first!
+        .appendingPathComponent("MuseSwitcher", isDirectory: true)
+    }
+    let url = dir.appendingPathComponent("relay.log")
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+       let size = attrs[.size] as? Int, size > 1_048_576 {
+      try? FileManager.default.removeItem(at: url)
+    }
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    let data = Data("\(stamp) [relay] \(line)\n".utf8)
+    if let fh = try? FileHandle(forWritingTo: url) {
+      defer { try? fh.close() }
+      _ = try? fh.seekToEnd()
+      try? fh.write(contentsOf: data)
+    } else {
+      try? FileManager.default.createDirectory(
+        at: dir, withIntermediateDirectories: true)
+      try? data.write(to: url)
+      try? FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+  }
   private var seenE2eeReplayKeys: [String: Int64] = [:]
 
   // Bound-device state
@@ -71,6 +126,15 @@ final class RelayService: @unchecked Sendable {
   private var pairSession: PairSession?
   private var pendingConfirm: PendingConfirm?
   private var boundSessions: [String: BoundSession] = [:]
+  // 1.13.5 LAN-direct bound sessions: registered devices that did the
+  // hs.hello handshake over the LAN HTTP server. Separate from relay
+  // boundSessions so a relay WS drop never kills a LAN approval
+  // session (and vice versa); cleared on config apply/stop/revoke.
+  private var lanBoundSessions: [String: BoundSession] = [:]
+  /// --remote-selftest only: auto-register the first LAN handshake
+  /// device (throwaway data dir; the emulator identity cannot be
+  /// known ahead of time). Never set in a normal launch.
+  var lanSelfTestAutoRegister = false
   private var allowSyncedGen: Int = -1
 
   init(
@@ -86,7 +150,9 @@ final class RelayService: @unchecked Sendable {
   }
 
   func currentState() -> RelayState {
-    queue.sync { state }
+    queue.async { [weak self] in self?.refreshCacheLocked() }
+    cacheLock.lock(); defer { cacheLock.unlock() }
+    return cachedState
   }
 
   func applyConfig(_ newConfig: RelayConfig) {
@@ -252,10 +318,22 @@ final class RelayService: @unchecked Sendable {
 
       let hasRemote = !self.config.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       guard hasRemote else { return }
-      let stale = self.wsLastRecvAtMs > 0 && (nowMs() - self.wsLastRecvAtMs > 12_000)
+      // 1.13.1: an interface/IP signature change alone used to force a
+      // full teardown+reconnect even when the socket was healthy.
+      // NWPathMonitor fires for VPN/Tailscale interface churn, IPv6
+      // changes and Wi-Fi roaming, so the phone saw constant
+      // reconnects and bound sessions were dropped each time. Only
+      // reconnect when the path was down, the socket is disconnected,
+      // or it is actually stale (no frame for 50s, matching the ping
+      // watchdog); a signature change on a live socket is just logged
+      // (LAN addresses above are already refreshed).
+      let stale = self.wsLastRecvAtMs > 0 && (nowMs() - self.wsLastRecvAtMs > 50_000)
       let changed = !prevSig.isEmpty && prevSig != sig
-      if !wasSatisfied || !self.state.remoteConnected || changed || stale {
+      if !wasSatisfied || !self.state.remoteConnected || stale {
+        self.relayLog("path-change reconnect wasSatisfied=\(wasSatisfied) connected=\(self.state.remoteConnected) stale=\(stale) changed=\(changed)")
         self.forceReconnectRemoteWsLocked(delaySeconds: 0.8)
+      } else if changed {
+        self.relayLog("path-change ignored (socket healthy)")
       }
     }
     mon.start(queue: queue)
@@ -288,6 +366,7 @@ final class RelayService: @unchecked Sendable {
   }
 
   private func publishStateLocked() {
+    refreshCacheLocked()
     let snap = state
     let cb = onStateChange
     DispatchQueue.main.async {
@@ -359,6 +438,7 @@ final class RelayService: @unchecked Sendable {
 
   private func clearBoundTransientLocked(clearPairSession: Bool) {
     boundSessions.removeAll()
+    if clearPairSession { lanBoundSessions.removeAll() }
     pendingConfirm = nil
     if clearPairSession { pairSession = nil }
     state.pendingPairing = nil
@@ -372,6 +452,7 @@ final class RelayService: @unchecked Sendable {
 
   private func publishBoundOnlineLocked() {
     state.boundOnlineDeviceIds = boundSessions.keys.sorted()
+    refreshCacheLocked()
   }
 
   private func emitBoundEvent(_ event: BoundDeviceEvent) {
@@ -380,11 +461,15 @@ final class RelayService: @unchecked Sendable {
   }
 
   func isRemoteConnected() -> Bool {
-    queue.sync { state.remoteConnected && wsTask != nil }
+    queue.async { [weak self] in self?.refreshCacheLocked() }
+    cacheLock.lock(); defer { cacheLock.unlock() }
+    return cachedRemoteConnected
   }
 
   func hasBoundSessions() -> Bool {
-    queue.sync { !boundSessions.isEmpty }
+    queue.async { [weak self] in self?.refreshCacheLocked() }
+    cacheLock.lock(); defer { cacheLock.unlock() }
+    return cachedHasBoundSessions
   }
 
   /// Delete host identity (reset relay secrets): bound devices must
@@ -565,6 +650,7 @@ final class RelayService: @unchecked Sendable {
     queue.sync {
       config.devices.removeAll { $0.deviceId == deviceId }
       boundSessions.removeValue(forKey: deviceId)
+      lanBoundSessions.removeValue(forKey: deviceId)
       if pendingConfirm?.deviceId == deviceId {
         pendingConfirm = nil
         state.pendingPairing = nil
@@ -589,6 +675,22 @@ final class RelayService: @unchecked Sendable {
           "kind": "event", "event": event, "data": data,
         ])
       }
+    }
+  }
+
+  /// Sign a host message (1.13.7 phone-logout commands) with the host
+  /// identity key. Async on the relay queue so a Keychain prompt can
+  /// never freeze the UI; completion gets base64url DER or nil.
+  func signHostMessage(_ text: String, completion: @escaping @Sendable (String?) -> Void) {
+    queue.async { [weak self] in
+      guard let self else { completion(nil); return }
+      if self.hostIdentity == nil {
+        self.hostIdentity = HostIdentityStore.loadOrCreate().key
+      }
+      guard let identity = self.hostIdentity,
+            let sig = try? identity.signature(for: Data(text.utf8))
+      else { completion(nil); return }
+      completion(RemoteCrypto.b64urlEncode(sig.derRepresentation))
     }
   }
 
@@ -945,6 +1047,342 @@ final class RelayService: @unchecked Sendable {
     }
   }
 
+
+  // MARK: - LAN bound-device E2E (1.13.5 approval over LAN direct)
+  //
+  // The LAN HTTP channel itself is plaintext (token-authenticated,
+  // private hosts only), so confirmation-card detail and decisions
+  // never travel it in the clear: a registered bound device first
+  // does the same signed hs.hello handshake as on the relay (channel
+  // id "lan" instead of roomId), then sends relay.confirmations /
+  // relay.decideConfirmation inside e2ee2 frames (P-256 ECDH +
+  // AES-256-GCM, seq-derived nonce, AAD-bound). The decision itself
+  // is additionally ECDSA-signed with a nonce (see AppController).
+  // Plain token-only LAN callers keep the historical method set but
+  // still cannot decide cards.
+
+  /// Methods allowed inside a LAN E2E session. Deliberately narrower
+  /// than the relay bound whitelist: approvals, login-state sync and
+  /// (1.13.9) attachment upload + the final sends carrying them.
+  static let lanBoundMethods: Set<String> = [
+    "relay.hostInfo", "relay.confirmations", "relay.decideConfirmation",
+    // 1.13.7: login-state sync pull exists ONLY here (LAN E2E). It is
+    // deliberately absent from the relay bound whitelist, and
+    // AppController rejects it for every non-LAN caller, so cookies
+    // can never travel the public relay. Logout commands/acks carry
+    // no cookie and are allowed on both bound channels.
+    "relay.loginSyncPull", "relay.loginSyncCommands", "relay.loginSyncAck",
+    // 1.13.9 remote attachments: chunk bytes and attachment-carrying
+    // sends must never travel plaintext LAN, so they ride this E2E
+    // session exactly like approval detail.
+    "relay.attachmentBegin", "relay.attachmentChunk",
+    "relay.attachmentStatus", "relay.attachmentFinish",
+    "relay.attachmentAbort",
+    "relay.sendChat", "relay.sendGroup", "relay.dispatch",
+  ]
+
+  /// hs.hello over LAN HTTP. Returns (httpStatus, jsonObject).
+  /// Caller (routeHttpRequest) has already checked the LAN bearer
+  /// token; this additionally requires a registered bound device
+  /// whose identity key signed the hello.
+  private func handleLanHandshakeLocked(
+    _ params: [String: Any]
+  ) -> (status: String, payload: [String: Any]) {
+    func fail(_ code: String, _ message: String)
+      -> (status: String, payload: [String: Any])
+    {
+      relayLog("lan-handshake reject code=\(code)")
+      return ("200 OK", ["ok": false, "error": "\(code): \(message)"])
+    }
+    guard config.enabled else {
+      return fail("method_not_allowed", "手机互联未开启")
+    }
+    guard let deviceId = params["deviceId"] as? String,
+          deviceId.count >= 16, deviceId.count <= 64,
+          let idPub = params["idPub"] as? String,
+          let ephPub = params["ephPub"] as? String,
+          let nonceC = params["nonceC"] as? String,
+          let sigB64 = params["sig"] as? String,
+          let tsNum = params["ts"] as? NSNumber
+    else {
+      return fail("invalid_params", "局域网审批握手参数不完整")
+    }
+    let ts = tsNum.int64Value
+    guard abs(nowMs() - ts) <= 90_000 else {
+      return fail("clock_skew", "手机与电脑系统时间偏差超过 90 秒")
+    }
+    // Host identity may not be loaded yet if relay was enabled before
+    // 1.13.5 LAN approval existed; load lazily like startAndroidPairing.
+    if hostIdentity == nil {
+      let loaded = HostIdentityStore.loadOrCreate()
+      hostIdentity = loaded.key
+      if loaded.key == nil {
+        return fail(
+          "pair_rejected",
+          "无法访问钥匙串保存主机身份密钥（OSStatus \(loaded.status)）；如弹出钥匙串授权请点「始终允许」")
+      }
+    }
+    guard let identity = hostIdentity, let hostId = hostDeviceIdStr,
+          let hostIdPub = hostIdPubB64
+    else {
+      return fail("pair_rejected", "电脑端主机身份不可用")
+    }
+    guard let idPubDer = RemoteCrypto.b64urlDecode(idPub),
+          RemoteCrypto.deviceId(forIdPubDer: idPubDer) == deviceId,
+          let deviceKey = try? P256.Signing.PublicKey(derRepresentation: idPubDer),
+          let sigDer = RemoteCrypto.b64urlDecode(sigB64),
+          let signature = try? P256.Signing.ECDSASignature(derRepresentation: sigDer),
+          deviceKey.isValidSignature(
+            signature,
+            for: Data(RemoteCrypto.helloSigningString(
+              roomId: RemoteCrypto.lanChannelId, deviceId: deviceId,
+              idPub: idPub, ephPub: ephPub, nonceC: nonceC, ts: ts).utf8)),
+          let ephData = RemoteCrypto.b64urlDecode(ephPub), ephData.count == 65,
+          let peerEph = try? P256.KeyAgreement.PublicKey(x963Representation: ephData),
+          let nonceCData = RemoteCrypto.b64urlDecode(nonceC), nonceCData.count == 16
+    else {
+      return fail("identity_mismatch", "设备身份校验失败")
+    }
+    if config.devices.first(where: { $0.deviceId == deviceId }) == nil {
+      if lanSelfTestAutoRegister {
+        // Self-test only (throwaway data dir): register the emulator
+        // identity so the LAN approval E2E can run headlessly.
+        let deviceName = String(((params["deviceName"] as? String) ?? "Android 设备")
+          .trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        let record = BoundRelayDevice(
+          deviceId: deviceId, idPub: idPub,
+          deviceName: deviceName.isEmpty ? "Android 设备" : deviceName,
+          platform: "android", createdAtMs: nowMs(),
+          lastSeenAtMs: nowMs(), scope: "dispatch", relayTokenHash: "")
+        config.devices.append(record)
+        emitBoundEvent(.registered(record))
+        relayLog("lan-handshake selftest-auto-registered")
+      } else {
+        return fail(
+          "device_revoked",
+          "本机尚未与这台 Mac 绑定：局域网审批需要已绑定设备。请先在 Mac「手机互联」点「添加设备」，用手机扫公网中继配对码完成一次绑定，之后局域网直连即可审批")
+      }
+    }
+    guard let record = config.devices.first(where: { $0.deviceId == deviceId }),
+          record.idPub == idPub
+    else {
+      return fail("identity_mismatch", "设备身份与 Mac 登记不一致，请重新绑定")
+    }
+    // ECDH + signed welcome (same construction as relay hs.welcome,
+    // channel id "lan" in transcript/signing strings).
+    let ephPriv = P256.KeyAgreement.PrivateKey()
+    let ephPubH = RemoteCrypto.b64urlEncode(ephPriv.publicKey.x963Representation)
+    let nonceH = RemoteCrypto.b64urlEncode(generateRandomBytes(16))
+    guard let shared = try? ephPriv.sharedSecretFromKeyAgreement(with: peerEph)
+    else {
+      return fail("internal", "密钥协商失败")
+    }
+    var sharedData = shared.withUnsafeBytes { Data($0) }
+    if sharedData.count < 32 {
+      sharedData = Data(count: 32 - sharedData.count) + sharedData
+    } else if sharedData.count > 32 {
+      sharedData = sharedData.suffix(32)
+    }
+    let transcript = RemoteCrypto.transcript(
+      roomId: RemoteCrypto.lanChannelId, deviceId: deviceId,
+      hostDeviceId: hostId, idPub: idPub, hostIdPub: hostIdPub,
+      ephPubC: ephPub, ephPubH: ephPubH, nonceC: nonceC, nonceH: nonceH)
+    let keys = RemoteCrypto.sessionKeys(sharedSecret: sharedData, transcript: transcript)
+    let welcomeTs = nowMs()
+    guard let sig = try? identity.signature(
+      for: Data(RemoteCrypto.welcomeSigningString(
+        roomId: RemoteCrypto.lanChannelId, hostDeviceId: hostId,
+        hostIdPub: hostIdPub, ephPub: ephPubH, nonceH: nonceH,
+        ts: welcomeTs).utf8))
+    else {
+      return fail("internal", "主机签名失败")
+    }
+    lanBoundSessions[deviceId] = BoundSession(
+      deviceId: deviceId, kC2H: keys.c2h, kH2C: keys.h2c,
+      createdAtMs: nowMs())
+    if let idx = config.devices.firstIndex(where: { $0.deviceId == deviceId }) {
+      config.devices[idx].lastSeenAtMs = nowMs()
+    }
+    emitBoundEvent(.seen(deviceId: deviceId, atMs: nowMs()))
+    state.lastClientAtMs = nowMs()
+    state.hostDeviceId = hostId
+    publishStateLocked()
+    relayLog("lan-handshake ok")
+    return ("200 OK", [
+      "ok": true,
+      "data": [
+        "phase": "hs.welcome",
+        "hostDeviceId": hostId,
+        "hostIdPub": hostIdPub,
+        "ephPub": ephPubH,
+        "nonceH": nonceH,
+        "ts": welcomeTs,
+        "sig": RemoteCrypto.b64urlEncode(sig.derRepresentation),
+        "lanApproval": true,
+      ] as [String: Any],
+    ])
+  }
+
+  /// Seal one inner object back to a LAN bound session (h2c seq is
+  /// allocated on the relay queue so GCM nonces never repeat).
+  /// Returns the outer e2ee2 frame object, or nil if the session is
+  /// gone/expired.
+  private func sealLanInnerLocked(
+    deviceId: String, inner: [String: Any]
+  ) -> [String: Any]? {
+    guard var session = lanBoundSessions[deviceId],
+          let hostId = hostDeviceIdStr else { return nil }
+    if session.sendSeq >= 10_000 || nowMs() - session.createdAtMs > 3_600_000 {
+      lanBoundSessions.removeValue(forKey: deviceId)
+      return nil
+    }
+    session.sendSeq += 1
+    lanBoundSessions[deviceId] = session
+    var payload = inner
+    let frameId = (inner["id"] as? String) ?? "m_\(UUID().uuidString.prefix(12))"
+    payload["id"] = frameId
+    payload["dir"] = "h2c"
+    payload["roomId"] = RemoteCrypto.lanChannelId
+    payload["seq"] = Int(session.sendSeq)
+    if payload["ts"] == nil { payload["ts"] = nowMs() }
+    guard let plain = try? JSONSerialization.data(withJSONObject: payload),
+          let sealed = RemoteCrypto.sealFrame(
+            plaintext: plain, key: session.kH2C, seq: session.sendSeq,
+            roomId: RemoteCrypto.lanChannelId, from: hostId,
+            to: deviceId, id: frameId)
+    else { return nil }
+    return [
+      "v": 2, "type": "e2ee2", "id": frameId,
+      "from": hostId, "to": deviceId,
+      "iv": sealed.iv, "ct": sealed.ct,
+    ]
+  }
+
+  /// One e2ee2 frame over LAN HTTP. Replies are sealed frames;
+  /// session-level failures (unknown/expired session, replayed seq,
+  /// undecryptable frame) return a plaintext named error so the
+  /// phone re-handshakes instead of guessing. No approval data is
+  /// ever in those plaintext errors.
+  private func handleLanE2ee2Locked(
+    conn: NWConnection, obj: [String: Any], corsOrigin: String?
+  ) {
+    func plainError(_ code: String, _ message: String) {
+      relayLog("lan-e2ee2 reject code=\(code)")
+      let payload: [String: Any] = ["ok": false, "error": "\(code): \(message)"]
+      let data = (try? JSONSerialization.data(withJSONObject: payload))
+        ?? Data("{\"ok\":false,\"error\":\"internal\"}".utf8)
+      sendHttp(conn: conn, status: "200 OK",
+               contentType: "application/json; charset=utf-8",
+               body: data, corsOrigin: corsOrigin)
+    }
+    guard let frameId = obj["id"] as? String,
+          let from = obj["from"] as? String,
+          let to = obj["to"] as? String,
+          let ivB64 = obj["iv"] as? String,
+          let ctB64 = obj["ct"] as? String,
+          let hostId = hostDeviceIdStr, to == hostId,
+          var session = lanBoundSessions[from]
+    else {
+      plainError("lan_session_expired", "局域网审批会话不存在或已过期，请重新握手")
+      return
+    }
+    if nowMs() - session.createdAtMs > 3_600_000 || session.recvSeq >= 10_000 {
+      lanBoundSessions.removeValue(forKey: from)
+      plainError("lan_session_expired", "局域网审批会话已过期，请重新握手")
+      return
+    }
+    guard let opened = RemoteCrypto.openFrame(
+      ivB64: ivB64, ctB64: ctB64, key: session.kC2H,
+      roomId: RemoteCrypto.lanChannelId, from: from, to: to, id: frameId)
+    else {
+      // Forged/tampered frame: never reaches the RPC handler.
+      session.decryptFailures += 1
+      if session.decryptFailures >= 5 {
+        lanBoundSessions.removeValue(forKey: from)
+      } else {
+        lanBoundSessions[from] = session
+      }
+      plainError("bad_signature", "局域网审批帧解密/校验失败，已拒绝")
+      return
+    }
+    guard opened.seq > session.recvSeq else {
+      plainError("replay_detected", "局域网审批帧序号重放，已拒绝")
+      return
+    }
+    guard let req = try? JSONSerialization.jsonObject(with: opened.plaintext)
+            as? [String: Any],
+          (req["id"] as? String) == frameId,
+          (req["dir"] as? String) == "c2h",
+          (req["roomId"] as? String) == RemoteCrypto.lanChannelId,
+          ((req["seq"] as? NSNumber)?.uint64Value) == opened.seq,
+          let method = req["method"] as? String
+    else {
+      plainError("bad_signature", "局域网审批帧内容校验失败，已拒绝")
+      return
+    }
+    session.recvSeq = opened.seq
+    session.decryptFailures = 0
+    lanBoundSessions[from] = session
+    let generation = session.generation
+    if let tsNum = req["ts"] as? NSNumber,
+       abs(nowMs() - tsNum.int64Value) > 90_000 {
+      if let frame = sealLanInnerLocked(deviceId: from, inner: [
+        "id": frameId, "ok": false,
+        "error": "clock_skew: 手机与电脑系统时间偏差超过 90 秒",
+      ]), let data = try? JSONSerialization.data(withJSONObject: frame) {
+        sendHttp(conn: conn, status: "200 OK",
+                 contentType: "application/json; charset=utf-8",
+                 body: data, corsOrigin: corsOrigin)
+      } else {
+        plainError("lan_session_expired", "局域网审批会话已过期，请重新握手")
+      }
+      return
+    }
+    guard Self.lanBoundMethods.contains(method) else {
+      if let frame = sealLanInnerLocked(deviceId: from, inner: [
+        "id": frameId, "ok": false,
+        "error": "method_not_allowed: 局域网加密通道仅用于审批、登录态同步与附件",
+      ]), let data = try? JSONSerialization.data(withJSONObject: frame) {
+        sendHttp(conn: conn, status: "200 OK",
+                 contentType: "application/json; charset=utf-8",
+                 body: data, corsOrigin: corsOrigin)
+      } else {
+        plainError("lan_session_expired", "局域网审批会话已过期，请重新握手")
+      }
+      return
+    }
+    let params = (req["params"] as? [String: Any]) ?? [:]
+    state.lastClientAtMs = nowMs()
+    publishStateLocked()
+    let handler = rpcHandler
+    Task { @MainActor in
+      let res = await handler(method, params, .boundDeviceLan(id: from))
+      var inner: [String: Any] = ["id": frameId, "ok": res.ok]
+      if let d = res.data { inner["data"] = d }
+      if let e = res.error { inner["error"] = e }
+      self.queue.async {
+        guard self.lanBoundSessions[from]?.generation == generation,
+              let frame = self.sealLanInnerLocked(deviceId: from, inner: inner),
+              let data = try? JSONSerialization.data(withJSONObject: frame)
+        else {
+          let payload: [String: Any] = [
+            "ok": false,
+            "error": "lan_session_expired: 局域网审批会话已过期，请重新握手",
+          ]
+          let errData = (try? JSONSerialization.data(withJSONObject: payload))
+            ?? Data("{\"ok\":false}".utf8)
+          self.sendHttp(conn: conn, status: "200 OK",
+                        contentType: "application/json; charset=utf-8",
+                        body: errData, corsOrigin: corsOrigin)
+          return
+        }
+        self.sendHttp(conn: conn, status: "200 OK",
+                      contentType: "application/json; charset=utf-8",
+                      body: data, corsOrigin: corsOrigin)
+      }
+    }
+  }
+
   // MARK: - LAN HTTP Server (NWListener)
 
   private func startLanServerLocked() {
@@ -1171,9 +1609,20 @@ final class RelayService: @unchecked Sendable {
         sendHttp(conn: conn, status: "401 Unauthorized", contentType: "application/json; charset=utf-8", body: errJson, corsOrigin: corsOrigin)
         return
       }
-      guard
-        let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-        let rpcMethod = obj["method"] as? String
+      guard let obj = try? JSONSerialization.jsonObject(with: body)
+              as? [String: Any]
+      else {
+        let errJson = Data("{\"ok\":false,\"error\":\"请求 JSON 格式错误\"}".utf8)
+        sendHttp(conn: conn, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: errJson, corsOrigin: corsOrigin)
+        return
+      }
+      if (obj["type"] as? String) == "e2ee2" {
+        state.lastClientAtMs = nowMs()
+        publishStateLocked()
+        handleLanE2ee2Locked(conn: conn, obj: obj, corsOrigin: corsOrigin)
+        return
+      }
+      guard let rpcMethod = obj["method"] as? String
       else {
         let errJson = Data("{\"ok\":false,\"error\":\"请求 JSON 格式错误\"}".utf8)
         sendHttp(conn: conn, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: errJson, corsOrigin: corsOrigin)
@@ -1182,6 +1631,18 @@ final class RelayService: @unchecked Sendable {
       let rpcParams = (obj["params"] as? [String: Any]) ?? [:]
       state.lastClientAtMs = nowMs()
       publishStateLocked()
+
+      // 1.13.5 LAN approval: signed bound-device handshake, then
+      // confirmation detail/decisions only inside e2ee2 frames.
+      if rpcMethod == "relay.lanHandshake" {
+        let (status, payload) = handleLanHandshakeLocked(rpcParams)
+        let outData = (try? JSONSerialization.data(withJSONObject: payload))
+          ?? Data("{\"ok\":false,\"error\":\"internal\"}".utf8)
+        sendHttp(conn: conn, status: status,
+                 contentType: "application/json; charset=utf-8",
+                 body: outData, corsOrigin: corsOrigin)
+        return
+      }
 
       let handler = self.rpcHandler
       Task { @MainActor in
@@ -1529,6 +1990,7 @@ final class RelayService: @unchecked Sendable {
 
   private func forceReconnectRemoteWsLocked(delaySeconds: Double) {
     guard config.enabled, !isSystemSleeping else { return }
+    wsReconnectAttempt = 0
     let raw = config.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !raw.isEmpty else { return }
     tearDownRemoteWsLocked()
@@ -1648,7 +2110,7 @@ final class RelayService: @unchecked Sendable {
         ping.setEventHandler { [weak self] in
           guard let self, self.wsActiveGen == gen, !self.isSystemSleeping, let t = self.wsTask else { return }
           let idleMs = nowMs() - self.wsLastRecvAtMs
-          if idleMs > 34_000 {
+          if idleMs > 50_000 {
             self.handleWsDisconnectLocked(gen: gen, reason: "心跳超时（休眠或网络切换）")
             return
           }
@@ -1670,6 +2132,7 @@ final class RelayService: @unchecked Sendable {
   private func handleWsDisconnectLocked(gen: Int, reason: String, httpStatus: Int? = nil) {
     guard wsActiveGen == gen, wsDisconnectHandledGen != gen else { return }
     wsDisconnectHandledGen = gen
+    relayLog("ws disconnect reason=\(reason.prefix(120)) http=\(httpStatus.map(String.init) ?? "-") attempt=\(wsReconnectAttempt)")
     state.remoteConnected = false
     state.connectedPeers = 0
     clearBoundTransientLocked(clearPairSession: false)
@@ -1707,6 +2170,15 @@ final class RelayService: @unchecked Sendable {
         switch result {
         case .success(let message):
           self.wsLastRecvAtMs = nowMs()
+          if self.wsConnectedLoggedGen != gen {
+            self.wsConnectedLoggedGen = gen
+            if self.wsReconnectAttempt > 0 {
+              self.relayLog("ws reconnected after attempt=\(self.wsReconnectAttempt)")
+            } else {
+              self.relayLog("ws connected")
+            }
+            self.wsReconnectAttempt = 0
+          }
           if !self.state.remoteConnected {
             self.state.remoteConnected = true
             self.state.error = self.wsUsingLegacyV1Worker
@@ -1739,9 +2211,19 @@ final class RelayService: @unchecked Sendable {
     wsSession?.invalidateAndCancel()
     wsSession = nil
 
+    // Exponential backoff 3/6/12/24/30s cap + jitter (was a fixed 3s
+    // retry forever, which hammered the Worker during outages and
+    // made the phone flap). Attempt resets on the first frame of a
+    // new connection and on wake/path recovery.
+    wsReconnectAttempt += 1
+    let baseSec = min(30.0, 3.0 * pow(2.0, Double(min(wsReconnectAttempt - 1, 4))))
+    let delaySec = baseSec + Double.random(in: 0...1.0)
+    state.error = "公网中继断开，\(Int(delaySec.rounded())) 秒后自动重连（第 \(wsReconnectAttempt) 次）…"
+    publishStateLocked()
+    relayLog("ws reconnect scheduled attempt=\(wsReconnectAttempt) delaySec=\(String(format: "%.1f", delaySec))")
     wsReconnectTimer?.cancel()
     let timer = DispatchSource.makeTimerSource(queue: queue)
-    timer.schedule(deadline: .now() + 3.0)
+    timer.schedule(deadline: .now() + delaySec)
     timer.setEventHandler { [weak self] in
       guard let self, self.wsActiveGen == gen, self.config.enabled, !self.isSystemSleeping else { return }
       self.wsReconnectTimer = nil

@@ -88,6 +88,25 @@ let skillsTab: "skills" | "plugins" | "sync_hub" = "skills";
 let syncSubTab: "backup" | "relay_vault" = "backup";
 let relayVaultSoulAccountId = "";
 let relayVaultDraft: RelayVaultConfig | null = null;
+// 1.13.0 approval-notify form draft: typed webhook URLs/secret live
+// only in this in-memory draft until saved to the Mac 0600 file.
+const approvalNotifyDraft: {
+  wecomUrl: string; qqUrl: string; qqSecret: string;
+  qqMode: "official" | "webhook" | null;
+  qqBotAppId: string; qqBotSecret: string; qqBotOpenId: string;
+  qqBotAddLink: string;
+  wecomEnabled: boolean | null; qqEnabled: boolean | null;
+  reminder: number | null;
+  monitorAccountPage: boolean | null;
+} = {
+  wecomUrl: "", qqUrl: "", qqSecret: "", qqMode: null,
+  qqBotAppId: "", qqBotSecret: "", qqBotOpenId: "", qqBotAddLink: "",
+  wecomEnabled: null, qqEnabled: null, reminder: null,
+  monitorAccountPage: null,
+};
+// Saved QQ-bot add-link / QR image, fetched on demand from the Mac
+// host (kept out of the snapshot); rendered locally as a QR.
+const qqBotQrCache = { loaded: false, loading: false, addLink: "", qrImageDataUrl: "" };
 let relayVaultDraftDirty = false;
 let relayVaultPeerReaderId = "";
 let relayVaultPeerSourceId = "";
@@ -201,6 +220,44 @@ let lastRenderedGroupFeedHtml = "";
 let lastRenderedGroupShellNoFeed = "";
 let isImeComposing = false;
 let pendingRenderAfterIme = false;
+// A native <select> menu is torn down when render() replaces
+// root.innerHTML, and background snapshots (5s account probe,
+// relay events, quota) arrive constantly — so an open dropdown
+// used to snap shut and the pick was lost/reset to the old value.
+// While a select menu is open, defer full renders and flush once
+// the interaction ends (change / Escape / blur / click elsewhere),
+// with a failsafe so the UI can never stay stale for long.
+let selectMenuOpenId: string | null = null;
+let selectMenuOpenedAtMs = 0;
+let pendingRenderAfterSelect = false;
+let selectMenuFailsafeTimer: number | null = null;
+function beginSelectInteraction(id: string): void {
+  selectMenuOpenId = id;
+  selectMenuOpenedAtMs = Date.now();
+  if (selectMenuFailsafeTimer !== null) window.clearTimeout(selectMenuFailsafeTimer);
+  selectMenuFailsafeTimer = window.setTimeout(() => {
+    selectMenuFailsafeTimer = null;
+    endSelectInteraction(0);
+  }, 20000);
+}
+function endSelectInteraction(flushDelayMs: number): void {
+  if (!selectMenuOpenId && !pendingRenderAfterSelect) return;
+  selectMenuOpenId = null;
+  if (selectMenuFailsafeTimer !== null) {
+    window.clearTimeout(selectMenuFailsafeTimer);
+    selectMenuFailsafeTimer = null;
+  }
+  if (pendingRenderAfterSelect) {
+    // Give the change handler's own snapshot a chance to render
+    // first (it clears the pending flag); flush only if none came.
+    window.setTimeout(() => {
+      if (pendingRenderAfterSelect && !selectMenuOpenId) {
+        pendingRenderAfterSelect = false;
+        render();
+      }
+    }, flushDelayMs);
+  }
+}
 
 function applyDynamicAvatarAccent(): void {
   const root = document.documentElement;
@@ -687,6 +744,9 @@ type ModalState =
       kind: "downloads";
     }
   | {
+      kind: "donate";
+    }
+  | {
       kind: "tasks";
       loading: boolean;
       items: ScheduledTaskItem[];
@@ -717,6 +777,8 @@ type ModalState =
       } | null;
       troubleshootOpen?: boolean;
       troubleshootInput?: string;
+      loginSyncDeviceId?: string;
+      loginSyncChecked?: string[];
       troubleshootOutcome?: {
         status: "ok" | "warn" | "err";
         title: string;
@@ -1070,11 +1132,11 @@ function renderTopBar(): string {
   const upd = snapshot.updateState;
 
   let updateBtnHtml = "";
-  if (upd?.status === "downloading" || upd?.status === "installing") {
+  if (upd?.status === "downloading") {
     const pct = Math.round((upd.progress || 0) * 100);
     updateBtnHtml = `<button class="update-pill" id="btn-open-update-modal" data-no-drag="1">${ICO.download} ${t("updating", languagePref)} ${pct}%</button>`;
   } else if (upd?.hasUpdate && upd.latestVersion) {
-    updateBtnHtml = `<button class="update-pill pulse" id="btn-open-update-modal" data-no-drag="1" title="${bi("发现新版本，点击查看并自动更新", "New version available")}">${ICO.sparkles} ${t("updatePrefix", languagePref)} v${esc(upd.latestVersion)}</button>`;
+    updateBtnHtml = `<button class="update-pill pulse" id="btn-open-update-modal" data-no-drag="1" title="${bi("发现新版本，点击查看并下载（手动替换）", "New version available")}">${ICO.sparkles} ${t("updatePrefix", languagePref)} v${esc(upd.latestVersion)}</button>`;
   }
 
   let primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("addAccount", languagePref)}</button>`;
@@ -1534,6 +1596,7 @@ function renderSidebar(): string {
                     <span class="acc-name">${esc(g.name)}</span>
                     <span class="badge">${modeLabel}</span>
                     <span class="badge muted">${g.members.length}人</span>
+                    ${isolationBadge(g.syncToOtherDevices !== false, g.memoryIsolated === true)}
                   </div>
                   <div class="acc-sub">${g.messages.length} 条消息 · ${g.sharedSkills.filter((s) => s.enabled).length} 技能已启用</div>
                   <div class="acc-ops" data-stop-prop="1">
@@ -1857,6 +1920,60 @@ function renderModelSelector(opts: {
   </span>`;
 }
 
+/** 1.13.8 per-chat isolation toggles (group + direct). Boundary:
+ * Mux guarantees no cross-device sync and no cross-chat context
+ * injection; the platform account's own memory learning is decided
+ * by the platform — strong isolation needs a dedicated account. */
+function isolationBadge(sync: boolean, iso: boolean): string {
+  if (!sync) return `<span class="badge danger">${bi("仅本机", "Local only")}${iso ? bi("·已隔离", "·Isolated") : ""}</span>`;
+  if (iso) return `<span class="badge ok">${bi("已隔离", "Isolated")}</span>`;
+  return "";
+}
+function renderIsolationToggles(kind: "group" | "direct", id: string, sync: boolean, iso: boolean): string {
+  const boundary = bi(
+    "Mux 层隔离：不同步则另一端不可见、不进跨端快照与记忆备份同步；记忆隔离开则不注入共享上下文/简报/技能，独立协议会话。边界：消息发给成员 Muse 账号后，平台账号自身记忆是否学习由平台决定，Mux 无法保证账号记忆零污染——强隔离请用专用账号。",
+    "Mux-level isolation: local-only chats are invisible on the other device and excluded from cross-device snapshots and memory-backup sync; memory isolation skips shared context/brief/skills with a separate protocol session. Boundary: once a message reaches a member Muse account, whether the platform account learns from it is up to the platform — Mux cannot guarantee zero account-memory pollution; use a dedicated account for strong isolation."
+  );
+  return `
+    <span class="hint-text" title="${esc(boundary)}" style="display:inline-flex;gap:10px;align-items:center">
+      <label title="${esc(boundary)}"><input type="checkbox" data-iso-sync="${kind}:${esc(id)}" ${sync ? "checked" : ""} /> ${bi("同步到其他设备", "Sync to other devices")}</label>
+      <label title="${esc(boundary)}"><input type="checkbox" data-iso-mem="${kind}:${esc(id)}" ${iso ? "checked" : ""} /> ${bi("记忆隔离", "Memory isolation")}</label>
+      ${isolationBadge(sync, iso)}
+    </span>`;
+}
+async function applyIsolationToggle(kind: "group" | "direct", id: string, patch: { sync?: boolean; isolated?: boolean }) {
+  let deleteRemoteCopy: boolean | undefined;
+  if (patch.sync === false) {
+    const keep = confirm(
+      bi(
+        "关同步后：本对话只存在本机，另一端不可见；历史保留本机，记忆隔离自动开启（可手动关）。\n\n另一端已同步的副本：点「确定」保留副本（默认，不删，之后不再更新）；点「取消」则在下次同步时删除另一端副本。",
+        "Sync off: this chat stays on this device only and is invisible on the other device; history is kept here and memory isolation turns on automatically (you may turn it off).\n\nExisting copy on the other device: OK keeps it (default, no longer updated); Cancel deletes it on the next sync."
+      )
+    );
+    deleteRemoteCopy = !keep;
+  }
+  try {
+    snapshot = await api.setChatIsolation({ kind, id, ...patch, deleteRemoteCopy });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+  render();
+}
+function bindIsolationToggles() {
+  document.querySelectorAll<HTMLInputElement>("[data-iso-sync]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const [kind, id] = (el.dataset.isoSync || "").split(/:(.+)/).filter(Boolean);
+      void applyIsolationToggle(kind as "group" | "direct", id, { sync: el.checked });
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-iso-mem]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const [kind, id] = (el.dataset.isoMem || "").split(/:(.+)/).filter(Boolean);
+      void applyIsolationToggle(kind as "group" | "direct", id, { isolated: el.checked });
+    });
+  });
+}
+
 /** P1 direct-chat sidebar: member picker + conversation list. */
 function renderDirectSidebar(): string {
   if (!snapshot) return "";
@@ -1885,6 +2002,7 @@ function renderDirectSidebar(): string {
           <div class="acc-name-row">
             <span class="acc-name">${esc(c.title)}</span>
             <span class="badge">${kindLabel}</span>
+            ${isolationBadge(c.syncToOtherDevices !== false, c.memoryIsolated === true)}
             ${dangling ? `<span class="badge danger">${bi("成员未在本机配置", "Member not configured here")}</span>` : ""}
           </div>
           <div class="acc-sub">${esc(resolveMemberName(c.member))} · ${c.messages.length} 条消息${c.model ? ` · ${esc(c.model)}` : ""}</div>
@@ -2002,6 +2120,7 @@ function renderDirectStage(): string {
         <span class="badge">${chat.member.kind === "muse" ? "Muse · " + bi("协议", "Protocol") : chat.member.kind.toUpperCase()}</span>
         <span class="hint-text">${esc(resolveMemberName(chat.member))}</span>
         ${renderModelSelector({ scope: "direct", chatId: chat.id, member: chat.member, current: chat.model || null })}
+        ${renderIsolationToggles("direct", chat.id, chat.syncToOtherDevices !== false, chat.memoryIsolated === true)}
         <div class="spacer"></div>
         ${generating ? `<button class="btn sm danger" id="btn-direct-stop">${bi("停止生成", "Stop")}</button>` : ""}
       </div>
@@ -2263,9 +2382,7 @@ function renderGroupStage(): string {
             }
           </span>
           <div class="spacer"></div>
-          <button class="btn xs ${groupIsolateMemory ? "primary" : ""}" id="btn-toggle-group-isolate" title="${t("groupIsolateMemTip", languagePref)}">
-            ${ICO.shield} ${t("groupIsolateMem", languagePref)}
-          </button>
+          ${renderIsolationToggles("group", g.id, g.syncToOtherDevices !== false, g.memoryIsolated === true)}
         </div>
 
         <div class="chat-feed" id="chat-feed" data-group-id="${esc(g.id)}"><!--MUSE_CHAT_FEED_START-->${messagesHtml}<!--MUSE_CHAT_FEED_END--></div>
@@ -4430,7 +4547,7 @@ function renderSettingsStage(): string {
   const st = snapshot.settings;
   const upd = snapshot.updateState;
   const isChecking = upd?.status === "checking";
-  const isUpdating = upd?.status === "downloading" || upd?.status === "installing";
+  const isUpdating = upd?.status === "downloading";
   const pct = Math.round((upd?.progress || 0) * 100);
 
   const noticeHtml = renderSubViewNotice();
@@ -4451,7 +4568,7 @@ function renderSettingsStage(): string {
             <div class="panel-card-head">
               <div>
                 <div class="panel-card-title">
-                  ${ICO.sparkles} 软件更新与自动升级
+                  ${ICO.sparkles} 软件更新
                   <span class="badge muted">当前 v${esc(snapshot.appVersion)}</span>
                   ${
                     upd?.hasUpdate && upd.latestVersion
@@ -4461,13 +4578,13 @@ function renderSettingsStage(): string {
                         : ""
                   }
                 </div>
-                <div class="panel-card-desc">${esc(upd?.message || "从 GitHub Releases 检查新版本，并支持一键下载、自动替换与重启。")}</div>
+                <div class="panel-card-desc">${esc(upd?.message || "从 GitHub Releases（zgyi9023/musemux）检查新版本；有新版时下载更新包并校验 SHA-256，解压后手动替换，不会自动安装。")}</div>
               </div>
               <div class="field-row">
                 <button class="btn sm" id="btn-check-updates" ${isChecking || isUpdating ? "disabled" : ""}>${ICO.refresh} ${isChecking ? "检查中…" : "检查更新"}</button>
                 ${
                   upd?.hasUpdate
-                    ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `更新中 ${pct}%` : "立即自动更新"}</button>`
+                    ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `下载中 ${pct}%` : "下载更新包"}</button>`
                     : ""
                 }
               </div>
@@ -4480,10 +4597,15 @@ function renderSettingsStage(): string {
                   </div>`
                 : ""
             }
+            ${upd?.hasUpdate && upd.releaseNotes ? `<div class="release-notes-box" data-no-i18n="1" style="margin-top:10px;max-height:160px;overflow:auto">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)).slice(0, 1200))}</div>` : ""}
+            <div class="field-row" style="gap:8px;align-items:center;margin-top:8px">
+              ${upd?.releaseUrl ? `<button class="btn sm" id="btn-open-release-url-settings">打开 Release 页</button>` : ""}
+              <small>${upd?.checkedAtMs ? `上次检查：${esc(new Date(upd.checkedAtMs).toLocaleString())}（自动检查每天至多一次，结果缓存）` : "尚未检查过更新"}</small>
+            </div>
             <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px">
               <div>
-                <strong>启动时自动检查更新</strong>
-                <small>后台静默检测 GitHub Releases 新版本，有更新时在顶部栏轻提示。</small>
+                <strong>自动检查更新</strong>
+                <small>每天至多自动查一次 GitHub Releases（结果缓存）；发现新版时界面提示并推一条系统通知（每个版本只推一次，受桌面通知开关控制）。不会自动下载或安装，下载后由你确认手动替换。</small>
               </div>
               <input type="checkbox" class="switch" id="set-auto-updates" ${st.autoCheckUpdates === true ? "checked" : ""} />
             </div>
@@ -4508,10 +4630,114 @@ function renderSettingsStage(): string {
             <div class="toggle-row">
               <div>
                 <strong>${bi("全自动派活 API（本机）", "Auto Dispatch API (local)")}</strong>
-                <small>${bi("开启后在本机 127.0.0.1:18422 提供带令牌的派活接口，主号 Muse 经 SSH 调用即可给群成员派任务、查回复，无需手动粘贴。令牌在应用数据目录 dispatch-api-token（0600）。确认卡仍挂起等你决策，绝不自动批准。", "When on, exposes a token-authenticated dispatch API on 127.0.0.1:18422 so the main Muse can dispatch to group members over SSH without manual pasting. Token: dispatch-api-token (0600) in app data. Approval cards still suspend, never auto-approved.")}</small>
+                <small>${bi("开启后在本机 127.0.0.1:18422 提供带令牌的派活接口，指挥账号 Muse 经 SSH 调用即可给群成员派任务、查回复，无需手动粘贴。令牌在应用数据目录 dispatch-api-token（0600）。确认卡仍挂起等你决策，绝不自动批准。", "When on, exposes a token-authenticated dispatch API on 127.0.0.1:18422 so the main Muse can dispatch to group members over SSH without manual pasting. Token: dispatch-api-token (0600) in app data. Approval cards still suspend, never auto-approved.")}</small>
               </div>
               <input type="checkbox" class="switch" id="set-dispatch-api" ${st.dispatchApiEnabled === true ? "checked" : ""} />
             </div>
+            ${(() => {
+              const an = snapshot.approvalNotify;
+              const wecomOn = approvalNotifyDraft.wecomEnabled ?? an?.wecomEnabled === true;
+              const qqOn = approvalNotifyDraft.qqEnabled ?? an?.qqEnabled === true;
+              const reminder = approvalNotifyDraft.reminder ?? an?.reminderMinutes ?? 10;
+              const monitorAccountPage = approvalNotifyDraft.monitorAccountPage
+                ?? an?.monitorAccountPageApprovals !== false;
+              const qqMode = approvalNotifyDraft.qqMode ?? an?.qqMode ?? "webhook";
+              const qqOfficial = qqMode === "official";
+              const captureListening = an?.qqCaptureState === "listening";
+              const botCredsSaved = an?.qqBotAppIdConfigured === true && an?.qqBotSecretConfigured === true;
+              const botAnySaved = an?.qqBotAppIdConfigured === true || an?.qqBotSecretConfigured === true || an?.qqBotOpenIdConfigured === true;
+              return `
+            <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px">
+              <strong>审批通知接口（企业微信 / QQ）</strong>
+              <div><small>各账号任务/单聊/账号页面出现确认卡时，Mac 汇聚后经下面接口通知你（可分别启停）：同一张卡每个接口只通知一次，超时未处理再提醒一次。摘要脱敏（账号、来源、截断概要、等待时长），不含完整内容/链接/密钥；地址与密钥只存本机 approval-notify.json（0600），不进同步与界面快照、不回显明文。通知只是提醒，不能批准确认卡。企业微信/QQ 开关、QQ 通知方式、监控账号页审批与超时提醒切换后立即保存；地址与密钥填写后点下方「保存通知接口」。</small></div>
+              <div class="toggle-row">
+                <div>
+                  <strong>监控账号页审批</strong>
+                  <small>默认开。轮询每个已登录账号自己的页面（含后台/休眠页面周期唤醒探测、已释放的冷账号轮流短暂唤醒探测，不占预热名额），不在任何群聊/单聊里的账号出现确认卡也会推 QQ/企业微信，并显示在手机审批页（标注「账号页面」）。边界：账号页卡没有协议编号，手机仅显示、按钮禁用，不能代批，需回 Mac 打开该账号页面处理；与群聊/单聊同一张卡只推一次。关闭后只监控群聊/单聊/记忆备份。此开关不改变「工具权限自动审批」——若自动审批开着，卡可能在探测前已被自动放行（日志会标注疑似自动放行）。${(an?.accountPagePendingCount ?? 0) > 0 ? `当前账号页待批 ${an?.accountPagePendingCount} 张。` : ""}</small>
+                </div>
+                <input type="checkbox" class="switch" id="an-monitor-account-page" ${monitorAccountPage ? "checked" : ""} />
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>企业微信群机器人</strong>
+                  <small>${an?.wecomConfigured ? "已配置地址（输入框留空表示不修改，重新粘贴可更换）" : "在企业微信群里添加「群机器人」后，把 webhook 地址粘贴到下面"}</small>
+                </div>
+                <input type="checkbox" class="switch" id="an-wecom-enabled" ${wecomOn ? "checked" : ""} />
+              </div>
+              <div class="field-row" style="gap:8px">
+                <input type="password" class="input" id="an-wecom-url" autocomplete="off" placeholder="${an?.wecomConfigured ? "已配置（留空不修改）" : "粘贴企业微信 webhook 地址（https://qyapi.weixin.qq.com/…）"}" value="${esc(approvalNotifyDraft.wecomUrl)}" style="flex:1;min-width:260px" />
+                <button class="btn sm" id="btn-an-test-wecom" ${an?.wecomConfigured ? "" : "disabled"}>发送测试</button>
+                ${an?.wecomConfigured ? `<button class="btn sm" id="btn-an-clear-wecom">清除</button>` : ""}
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>QQ 审批通知</strong>
+                  <small>${qqOfficial ? "QQ 官方机器人私聊通知（推荐）：用开放平台机器人的 AppID/AppSecret 主动私聊你" : "通用 webhook：把 JSON 发到你自己的桥接/转发地址（旧配置保留，切回官方机器人不丢失）"}</small>
+                </div>
+                <input type="checkbox" class="switch" id="an-qq-enabled" ${qqOn ? "checked" : ""} />
+              </div>
+              <div class="field-row" style="gap:8px;align-items:center">
+                <small>QQ 通知方式</small>
+                <select id="an-qq-mode" class="select" style="min-width:260px">
+                  <option value="official" ${qqOfficial ? "selected" : ""}>QQ 官方机器人（推荐）</option>
+                  <option value="webhook" ${qqOfficial ? "" : "selected"}>通用 webhook（旧方式）</option>
+                </select>
+                <small>两种方式二选一发送，配置互不覆盖；切换后点「保存通知接口」生效。</small>
+              </div>
+              ${qqOfficial ? `
+              <div><small>配置步骤：① QQ 开放平台 q.qq.com 创建机器人，接入方式选 <strong>WebSocket</strong>（不要填 Webhook 回调地址）；② 服务范围开通<strong>单聊</strong>，沙箱/开发设置里把自己加为测试用户（开发体验用户）；③ 在开发设置复制 AppID、生成 AppSecret，只填到下面并点「保存通知接口」（不要发到任何聊天）；④ <strong>扫码添加机器人</strong>：在开放平台机器人页点机器人名字旁的链接图标复制主页/添加链接，粘贴到下面生成二维码（本地离线生成，不外传），或导入开放平台的二维码图片，手机 QQ 扫码加好友；⑤ 点「捕获 openid」，3 分钟内给机器人发任意一条私聊消息，自动填入接收人；⑥ 打开上方 QQ 开关并保存，点「发送测试」，私聊收到即完成。主动私聊受官方频控（未认证 5 次/秒、30 次/分；同一好友 20 次/分、每天最多 1000 条），且必须先加好友并互动过；未加好友/拒收/无权限时测试会明确显示原因。</small></div>
+              <div class="field-row" style="gap:8px;margin-top:8px">
+                <input type="text" class="input" id="an-qqbot-appid" autocomplete="off" placeholder="${an?.qqBotAppIdConfigured ? "AppID 已配置（留空不修改）" : "AppID（开放平台开发设置里复制）"}" value="${esc(approvalNotifyDraft.qqBotAppId)}" style="flex:1;min-width:260px" />
+              </div>
+              <div class="field-row" style="gap:8px;margin-top:8px">
+                <input type="password" class="input" id="an-qqbot-secret" autocomplete="off" placeholder="${an?.qqBotSecretConfigured ? "AppSecret 已配置（留空不修改，不回显）" : "AppSecret（只填这里，不要发聊天；只存本机 0600）"}" value="${esc(approvalNotifyDraft.qqBotSecret)}" style="flex:1;min-width:260px" />
+              </div>
+
+              <div style="margin-top:10px"><strong>扫码添加机器人</strong></div>
+              <div><small>在 QQ 开放平台机器人页，点机器人名字旁的链接图标复制主页/添加链接，粘贴到下面：二维码在本机离线生成（不调用在线服务、不外传），链接只存本机 approval-notify.json（0600）。也可以导入开放平台保存的二维码图片直接展示。手机 QQ 扫码添加好友后，再走下面的 openid 捕获。</small></div>
+              <div class="field-row" style="gap:8px;margin-top:8px">
+                <input type="text" class="input" id="an-qqbot-addlink" autocomplete="off" placeholder="${an?.qqBotAddLinkConfigured ? "添加链接已保存（粘贴新链接可替换，留空不修改）" : "粘贴机器人主页/添加链接（开放平台机器人名字旁链接图标复制）"}" value="${esc(approvalNotifyDraft.qqBotAddLink)}" style="flex:1;min-width:260px" />
+                <button class="btn sm" id="btn-an-import-qqbot-qr">导入二维码图片</button>
+                <input type="file" id="an-qqbot-qr-file" accept="image/png,image/jpeg,image/webp" style="display:none" />
+                ${(an?.qqBotAddLinkConfigured || an?.qqBotQrImageConfigured) ? `<button class="btn sm" id="btn-an-clear-qqbot-qr">清除二维码</button>` : ""}
+              </div>
+              <div class="field-row" style="gap:12px;margin-top:8px;align-items:flex-start">
+                <div id="an-qqbot-qr-box" style="width:184px;height:184px;background:#fff;border:1px solid var(--border);border-radius:8px;padding:8px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;overflow:hidden">${approvalNotifyDraft.qqBotAddLink.trim() ? makeQrSvg(approvalNotifyDraft.qqBotAddLink.trim()) : qqBotQrCache.qrImageDataUrl ? `<img src="${qqBotQrCache.qrImageDataUrl}" alt="机器人添加二维码" style="max-width:100%;max-height:100%" />` : qqBotQrCache.addLink ? makeQrSvg(qqBotQrCache.addLink) : `<small style="color:#666;text-align:center">粘贴添加链接或导入二维码图片后，这里显示二维码</small>`}</div>
+                <div><small>${approvalNotifyDraft.qqBotAddLink.trim() ? "预览：粘贴的链接已生成二维码，点「保存通知接口」后长期保留；现在即可用手机 QQ 扫码添加。" : an?.qqBotQrImageConfigured ? "已保存导入的二维码图片，手机 QQ 扫码即可添加机器人好友。" : an?.qqBotAddLinkConfigured ? "已保存添加链接，二维码本地生成；手机 QQ 扫码即可添加机器人好友。" : "还没有二维码：粘贴链接（输入即预览，保存后保留）或导入图片，二选一即可。"}<br/>扫码添加后：点下方「捕获 openid」→ 给机器人发一条私聊消息 → 点「发送测试」。</small></div>
+              </div>
+              <div class="field-row" style="gap:8px;margin-top:8px">
+                <input type="password" class="input" id="an-qqbot-openid" autocomplete="off" placeholder="${an?.qqBotOpenIdConfigured ? "接收人 openid 已配置（留空不修改）" : "接收人 openid（点右侧捕获自动填入，也可手动粘贴；不是 QQ 号）"}" value="${esc(approvalNotifyDraft.qqBotOpenId)}" style="flex:1;min-width:260px" />
+                <button class="btn sm" id="btn-an-capture-qqbot" ${botCredsSaved ? "" : "disabled"}>${captureListening ? "停止捕获" : "捕获 openid"}</button>
+                <button class="btn sm" id="btn-an-test-qq" ${an?.qqBotConfigured ? "" : "disabled"}>发送测试</button>
+                ${botAnySaved ? `<button class="btn sm" id="btn-an-clear-qqbot">清除机器人配置</button>` : ""}
+              </div>
+              ${an?.qqCaptureMessage ? `<div><small>捕获状态：${esc(an.qqCaptureMessage)}</small></div>` : `<div><small>${botCredsSaved ? "AppID/AppSecret 已保存，可点「捕获 openid」；捕获期间请勿让其他程序同时连同一机器人。" : "先填 AppID/AppSecret 并点「保存通知接口」，「捕获 openid」才会可用。"}</small></div>`}
+              ` : `
+              <div class="field-row" style="gap:8px">
+                <input type="password" class="input" id="an-qq-url" autocomplete="off" placeholder="${an?.qqConfigured ? "已配置（留空不修改）" : "粘贴 QQ webhook 地址（https://…）"}" value="${esc(approvalNotifyDraft.qqUrl)}" style="flex:1;min-width:260px" />
+                <button class="btn sm" id="btn-an-test-qq" ${an?.qqConfigured ? "" : "disabled"}>发送测试</button>
+                ${an?.qqConfigured ? `<button class="btn sm" id="btn-an-clear-qq">清除</button>` : ""}
+              </div>
+              <div class="field-row" style="gap:8px;margin-top:8px">
+                <input type="password" class="input" id="an-qq-secret" autocomplete="off" placeholder="${an?.qqSecretConfigured ? "QQ 密钥已配置（留空不修改）" : "QQ 密钥（可选，发送时带 X-MuseMux-Secret 与 HMAC 签名头）"}" value="${esc(approvalNotifyDraft.qqSecret)}" style="flex:1;min-width:260px" />
+              </div>
+              <div><small>通用 webhook 请求为 JSON（含 account/summary/waitingMinutes 与 text.content）。官方机器人配置如已填写会被保留，切回「QQ 官方机器人」即可继续用。</small></div>
+              `}
+              <div class="toggle-row">
+                <div>
+                  <strong>超时未处理提醒</strong>
+                  <small>首次通知后仍未处理时，每个接口再提醒一次；关闭则只通知一次。</small>
+                </div>
+                <select id="an-reminder" class="select" style="min-width:205px">
+                  ${[0, 5, 10, 30, 60].map((v) => `<option value="${v}" ${reminder === v ? "selected" : ""}>${v === 0 ? "关闭" : `${v} 分钟后提醒一次`}</option>`).join("")}
+                </select>
+              </div>
+              <div class="field-row" style="gap:8px;align-items:center">
+                <button class="btn sm primary" id="btn-an-save">保存通知接口</button>
+                ${an?.lastResult ? `<small>最近结果：${esc(an.lastResult)}</small>` : `<small>填好后先点「保存通知接口」，再点对应「发送测试」确认收到。</small>`}
+              </div>
+            </div>`;
+            })()}
             ${(() => {
               const autoPl = snapshot.plugins.find((p) => p.id === "builtin-auto-approve");
               const preferSingle = autoPl?.config?.preferSingleAllow !== false;
@@ -4646,13 +4872,13 @@ function renderSettingsStage(): string {
             <div class="panel-card-head">
               <div>
                 <div class="panel-card-title">${ICO.github} 开源仓库与反馈</div>
-                <div class="panel-card-desc">喜欢欢迎点个 Star 支持，有新需求或问题欢迎提交 Issue。也可以微信打赏支持开发：</div>
-                <div class="donate-slot"><img src="./assets/wechat-donate.png" alt="打赏支持" width="160" onerror="this.replaceWith(Object.assign(document.createElement('span'),{textContent:'打赏支持（收款码见仓库 README）'}))" /></div>
+                <div class="panel-card-desc">喜欢欢迎点个 Star 支持，有新需求或问题欢迎提交 Issue。</div>
               </div>
               <div class="field-row">
                 <button class="btn sm primary" data-open-url="${GITHUB_REPO_URL}">${ICO.github} Star</button>
                 <button class="btn sm" data-open-url="${resolveLang(languagePref) === "en-US" ? COMMUNITY_URL_EN : COMMUNITY_URL_ZH}">${ICO.accounts} ${bi("交流群", "Community")}</button>
                 <button class="btn sm" data-open-url="${GITHUB_ISSUE_URL}">${ICO.messageCircle} ${bi("提 Issue", "Issue")}</button>
+                <button class="btn sm" id="btn-open-donate-modal">${bi("打赏支持", "Support")}</button>
               </div>
             </div>
           </div>
@@ -4754,7 +4980,7 @@ function renderModal(): string {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel-subtle);border-radius:10px;padding:10px">
           <div>
             <div style="font-weight:650">允许已绑定手机审批确认卡</div>
-            <div class="hint-text">默认关闭。开启后，绑定手机可查看待确认详情（账号/操作/摘要）并批准或拒绝；决定经设备密钥签名、二次确认并留痕，超时不自动批准。关闭后确认卡只能在本机处理。</div>
+            <div class="hint-text">默认关闭。开启后，绑定手机可查看待确认详情（账号/操作/摘要）并批准或拒绝——公网中继与局域网直连均可：局域网下审批详情与决定走同一套端到端加密通道（P-256 ECDH + AES-GCM），决定经设备密钥签名（含 nonce 防重放）、手机一次点选即提交并留痕，超时不自动批准。关闭后确认卡只能在本机处理。</div>
           </div>
           <button class="btn sm ${cfg.allowRemoteApproval ? "primary" : ""}" id="btn-toggle-remote-approval">${cfg.allowRemoteApproval ? "已开启 · 点击关闭" : "开启远程审批"}</button>
         </div>
@@ -4773,6 +4999,82 @@ function renderModal(): string {
       </div>
     `;
 
+    const loginSyncChecked = new Set(rm.loginSyncChecked || []);
+    const loginSyncDeviceId =
+      rm.loginSyncDeviceId && boundDevices.some((d) => d.deviceId === rm.loginSyncDeviceId)
+        ? rm.loginSyncDeviceId
+        : boundDevices[0]?.deviceId || "";
+    const syncedLogins = snapshot.syncedLogins || [];
+    const loginSyncOffer = snapshot.loginSyncOffer || null;
+    const statusLabel = (s: string) =>
+      s === "active" ? "手机已登录" : s === "logout_pending" ? "待手机上线执行登出" : "已失效（手机已登出）";
+    const loginSyncSection = `
+      <div style="border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px">
+        <div>
+          <div style="font-weight:650;font-size:13.5px">同步登录态到手机（手动 · 仅局域网）</div>
+          <div class="hint-text">默认关闭、不会自动同步。每次都要在这里逐个勾选账号并确认，手机在同一局域网（或 Tailscale）内点「接收」后，经端到端加密通道一次性交付，手机本机模式即可免重登。公网中继禁止传输 Cookie。只传 muse.ai / meta.com 的必要登录 Cookie，不传密码、不传其他站点。</div>
+          <div class="hint-text" style="color:var(--danger,#c0392b)">风险：同步后手机持有这些账号的登录钥匙；双设备同时在线可能触发平台风控；手机丢失/被盗时，拿到手机的人可能直接进入这些账号。可在下方「手机登录态管理」随时让手机登出。</div>
+        </div>
+        ${
+          boundDevices.length === 0
+            ? `<div class="hint-text">尚无已绑定设备：先在「公网加密中继」页「添加 Android 设备」完成一次绑定，之后局域网直连即可同步。</div>`
+            : `
+        <div class="field" style="margin:0">
+          <label>目标手机（已绑定设备）</label>
+          <select id="m-login-sync-device" class="input">
+            ${boundDevices.map((d) => `<option value="${esc(d.deviceId)}" ${d.deviceId === loginSyncDeviceId ? "selected" : ""}>${esc(d.deviceName)}${boundOnline.has(d.deviceId) ? " · 在线" : ""}</option>`).join("")}
+          </select>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <div class="hint-text">勾选要同步的账号（默认不勾选任何账号，包括新加的账号）：</div>
+          ${(snapshot.accounts || []).map((a) => `
+            <label style="display:flex;align-items:center;gap:8px;background:var(--panel-subtle);border-radius:10px;padding:8px 10px;cursor:pointer">
+              <input type="checkbox" data-login-sync-account="${esc(a.id)}" ${loginSyncChecked.has(a.id) ? "checked" : ""} />
+              <span style="font-weight:650">${esc(a.alias)}</span>
+              <span class="hint-text">${a.authState === "logged_out" ? "Mac 上未登录（同步会失败）" : "Mac 上已登录"}${syncedLogins.some((r) => r.deviceId === loginSyncDeviceId && r.accountId === a.id && r.status === "active") ? " · 已同步到该手机" : ""}</span>
+            </label>`).join("")}
+        </div>
+        ${
+          loginSyncOffer
+            ? `<div style="background:var(--panel-subtle);border-radius:10px;padding:10px">
+                <div style="font-weight:650">等待手机接收：${esc(loginSyncOffer.accountAliases.join("、"))} → ${esc(loginSyncOffer.deviceName)}</div>
+                <div class="hint-text">请在 5 分钟内（${esc(fmtMs(loginSyncOffer.expiresAtMs))} 前）让手机与本机同一局域网，在手机 MuseMux「设置 → 同步登录态」点「接收同步登录态」。超时或取消后需重新勾选确认。</div>
+                <button class="btn sm" id="btn-cancel-login-sync" style="margin-top:6px">取消本次同步</button>
+              </div>`
+            : `<button class="btn sm primary" id="btn-create-login-sync" ${loginSyncChecked.size ? "" : "disabled"}>确认并同步勾选的 ${loginSyncChecked.size} 个账号到手机</button>`
+        }`
+        }
+        <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:6px">
+          <div style="font-weight:650;font-size:13.5px">手机登录态管理</div>
+          <div class="hint-text">「让手机登出」只是清除手机本机保存的同步登录态，让该账号在手机上失效；不注销账号本身、不影响 Mac 登录。服务端会话彻底失效需改密码或在平台「登出所有设备」，Mux 不代做。手机离线时指令排队，下次连接（中继或局域网）先执行再回报。</div>
+          ${
+            syncedLogins.length === 0
+              ? `<div class="hint-text">还没有账号同步到手机。</div>`
+              : syncedLogins.map((r) => `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel-subtle);border-radius:10px;padding:8px 10px">
+                <div>
+                  <span style="font-weight:650">${esc(r.accountAlias)}</span>
+                  <span class="hint-text">→ ${esc(r.deviceName)} · 同步于 ${esc(fmtMs(r.syncedAtMs))} · ${esc(statusLabel(r.status))}${r.loggedOutAtMs ? ` · ${esc(fmtMs(r.loggedOutAtMs))}` : ""}</span>
+                </div>
+                ${r.status === "active" ? `<button class="btn sm" data-phone-logout="${esc(r.accountId)}" data-device-id="${esc(r.deviceId)}" data-alias="${esc(r.accountAlias)}">让手机登出</button>` : ""}
+              </div>`).join("")
+          }
+          ${
+            boundDevices.filter((d) => syncedLogins.some((r) => r.deviceId === d.deviceId && r.status === "active")).map((d) => `
+              <button class="btn sm" data-phone-logout-all="${esc(d.deviceId)}" data-device-name="${esc(d.deviceName)}">让「${esc(d.deviceName)}」全部已同步账号登出</button>`).join("")
+          }
+        </div>
+        ${
+          (snapshot.loginSyncAudit || []).length
+            ? `<div style="display:flex;flex-direction:column;gap:6px">
+                <div style="font-weight:650">登录态同步记录（最近 ${Math.min(8, (snapshot.loginSyncAudit || []).length)} 条，不含 Cookie）</div>
+                ${[...(snapshot.loginSyncAudit || [])].slice(-8).reverse().map((a) => `
+                  <div class="hint-text">${esc(fmtMs(a.atMs))} · ${esc(a.action)} · ${esc(a.accountAliases.join("、") || "—")} → ${esc(a.deviceName)}${a.detail ? ` · ${esc(a.detail)}` : ""}</div>`).join("")}
+              </div>`
+            : ""
+        }
+      </div>
+    `;
     const statusBadge = !cfg.enabled
       ? `<span class="relay-status-pill">未开启</span>`
       : rm.tab === "remote"
@@ -4849,7 +5151,7 @@ function renderModal(): string {
                 <label style="margin:0;white-space:nowrap">监听端口</label>
                 <input id="m-relay-port" class="input" type="number" min="1024" max="65535" value="${esc(rm.portInput)}" style="width:110px" />
                 <button class="btn sm" id="btn-save-relay-port">应用端口</button>
-                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网；App 内扫此码直连，扫中继码则走公网加密中继。连不上时检查 Mac 防火墙是否允许 MuseMux 接入连接</span>
+                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网；App 内扫此码直连，扫中继码则走公网加密中继。已绑定设备在局域网直连下也可审批确认卡（详情与决定端到端加密+签名）；未绑定设备请先在公网中继页「添加设备」绑定一次。连不上时检查 Mac 防火墙是否允许 MuseMux 接入连接</span>
               </div>
             `
                 : `
@@ -4949,11 +5251,32 @@ function renderModal(): string {
               }
             `
             }
+            ${loginSyncSection}
             <div class="hint-text" style="margin-top:10px;font-size:11.5px;opacity:.85">安全提示：配对凭证保存在二维码链接与手机本地存储中，共享屏幕或更换设备后建议点击下方「重置配对密钥」立即作废旧令牌。</div>
           </div>
           <div class="modal-foot" style="justify-content:space-between">
             <button class="btn sm" id="btn-reset-relay-secrets" title="立即作废旧二维码与已配对手机">重置配对密钥</button>
             <button class="btn primary" id="btn-cancel-modal">完成</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "donate") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:360px">
+          <div class="modal-head">
+            <span>${bi("微信打赏支持", "WeChat Support")}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="align-items:center;text-align:center;gap:12px">
+            <img src="./assets/wechat-donate.png" alt="${bi("微信打赏收款码", "WeChat support QR")}" width="220" style="border-radius:12px" onerror="this.replaceWith(Object.assign(document.createElement('span'),{textContent:'收款码见仓库 README'}))" />
+            <div class="hint-text">${bi("自愿打赏，不影响任何功能，感谢支持开发。", "Voluntary support; every feature stays free. Thank you!")}</div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn primary" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
           </div>
         </div>
       </div>
@@ -5031,7 +5354,7 @@ function renderModal(): string {
 
   if (modal.kind === "update") {
     const upd = snapshot.updateState;
-    const isBusy = upd?.status === "downloading" || upd?.status === "installing" || upd?.status === "checking";
+    const isBusy = upd?.status === "downloading" || upd?.status === "checking";
     const pct = Math.round((upd?.progress || 0) * 100);
     return `
       <div class="${modalBackdropCls}" id="modal-backdrop">
@@ -5052,16 +5375,16 @@ function renderModal(): string {
             </div>
             ${upd?.releaseTitle ? `<div style="font-weight:700;font-size:14px">${esc(upd.releaseTitle)}</div>` : ""}
             ${
-              upd?.status === "downloading" || upd?.status === "installing"
+              upd?.status === "downloading"
                 ? `<div class="update-banner">
-                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "正在自动更新…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "正在下载更新包…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
                     <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
                   </div>`
                 : upd?.status === "error"
                   ? `<div class="update-error-banner">
-                      <strong>⚠️ 自动更新失败（未重启）</strong>
+                      <strong>⚠️ 更新包下载失败</strong>
                       <div>${esc(upd.message || "网络连接中断，下载未完成")}</div>
-                      <div class="err-tip">点击下方「重试自动更新」将自动启用兼容通道重试；若网络仍受限，可点「前往 GitHub」手动下载安装包覆盖安装。</div>
+                      <div class="err-tip">点击下方「重试下载」将自动启用兼容通道重试；若网络仍受限，可点「前往 GitHub」手动下载。下载成功后解压手动替换，不会自动安装。</div>
                     </div>`
                   : `<div class="hint-text">${esc(upd?.message || "")}</div>`
             }
@@ -5080,7 +5403,7 @@ function renderModal(): string {
             ${
               upd?.hasUpdate && upd.downloadUrl
                 ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>稍后再说</button>
-                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "正在更新…" : upd.status === "error" ? "重试自动更新" : "立即自动更新并重启"}</button>`
+                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "正在下载…" : upd.status === "error" ? "重试下载" : "下载到「下载」文件夹"}</button>`
                 : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} 重新检查</button>
                    <button class="btn primary" id="btn-cancel-modal">知道了</button>`
             }
@@ -5101,7 +5424,7 @@ function renderModal(): string {
           <div class="modal-body">
             <div class="field">
               <label>账号名称 / 备注名（留空则自动识别邮箱）</label>
-              <input id="m-acc-alias" class="input" placeholder="例如 Muse 主号 / work@gmail.com" value="${esc(modal.alias)}" />
+              <input id="m-acc-alias" class="input" placeholder="例如 Muse 主账号 / work@gmail.com" value="${esc(modal.alias)}" />
             </div>
             ${modal.editingId ? `
             <div class="field">
@@ -6331,6 +6654,14 @@ function render(): void {
     return;
   }
 
+  // Never tear down the DOM while a native select menu is open:
+  // replacing innerHTML closes the menu and discards the pick.
+  if (selectMenuOpenId) {
+    pendingRenderAfterSelect = true;
+    return;
+  }
+  pendingRenderAfterSelect = false;
+
   // Never tear down the DOM while the user is actively composing CJK/IME text in any input/textarea
   const curActiveEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
   const isEditingInput = Boolean(
@@ -6346,6 +6677,10 @@ function render(): void {
 
   // Preserve active input/textarea focus + cursor selection + smart feed scroll across full shell re-renders
   const focusId = isEditingInput && curActiveEl?.id ? curActiveEl.id : null;
+  const selectFocusId =
+    curActiveEl?.tagName === "SELECT" && curActiveEl.id && root.contains(curActiveEl)
+      ? curActiveEl.id
+      : null;
   const focusSelStart =
     focusId && typeof curActiveEl?.selectionStart === "number" ? curActiveEl.selectionStart : null;
   const focusSelEnd =
@@ -6386,6 +6721,9 @@ function render(): void {
     }
   }
 
+  if (selectFocusId && document.activeElement?.id !== selectFocusId) {
+    document.getElementById(selectFocusId)?.focus({ preventScroll: true });
+  }
   if (focusId) {
     const restored = document.getElementById(focusId) as HTMLInputElement | HTMLTextAreaElement | null;
     if (restored && !restored.disabled) {
@@ -7144,11 +7482,7 @@ function bindEvents(): void {
     render();
   });
 
-  document.getElementById("btn-toggle-group-isolate")?.addEventListener("click", () => {
-    groupIsolateMemory = !groupIsolateMemory;
-    try { localStorage.setItem("muse_group_isolate_mem_v1", groupIsolateMemory ? "1" : "0"); } catch {}
-    render();
-  });
+  bindIsolationToggles();
 
   document.getElementById("btn-top-primary-cta")?.addEventListener("click", () => {
     const sec = snapshot?.activeSection ?? "accounts";
@@ -7193,6 +7527,10 @@ function bindEvents(): void {
   });
   document.getElementById("btn-check-updates")?.addEventListener("click", () => {
     void runAction(() => api.checkForUpdates(false));
+  });
+  document.getElementById("btn-open-release-url-settings")?.addEventListener("click", () => {
+    const url = snapshot?.updateState?.releaseUrl;
+    if (url) void runAction(() => api.openExternalUrl(url));
   });
 
   document.getElementById("account-search-input")?.addEventListener("input", (e) => {
@@ -7808,8 +8146,10 @@ function bindEvents(): void {
     const pendingQuote = groupQuoteByGroup.get(gid) || null;
     const rounds = getGroupRounds(gid);
     if (!rawText && pendingAtts.length === 0) return;
+    // Per-chat isolation notice is added by the native prompt
+    // builder; the legacy global toggle still wraps other groups.
     const text =
-      rawText && groupIsolateMemory
+      rawText && groupIsolateMemory && g.memoryIsolated !== true
         ? wrapGroupMemoryIsolationPrompt(rawText, resolveLang(languagePref))
         : rawText;
     // Clear draft, attachments & quote immediately and bump epoch so in-flight compressions can never resurrect sent images
@@ -8641,6 +8981,210 @@ function bindEvents(): void {
   document.getElementById("set-dispatch-api")?.addEventListener("change", (e) => {
     void runAction(() => api.updateSettings({ dispatchApiEnabled: (e.target as HTMLInputElement).checked }));
   });
+  // Approval-notify settings (draft survives re-renders; secrets
+  // live only in this in-memory draft until saved to the Mac file).
+  document.getElementById("an-wecom-url")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.wecomUrl = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qq-url")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqUrl = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qq-secret")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqSecret = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qqbot-appid")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqBotAppId = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qqbot-secret")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqBotSecret = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qqbot-openid")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqBotOpenId = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("an-qqbot-addlink")?.addEventListener("input", (e) => {
+    approvalNotifyDraft.qqBotAddLink = (e.target as HTMLInputElement).value;
+    // Live local QR preview without a full re-render (keeps focus).
+    const box = document.getElementById("an-qqbot-qr-box");
+    const link = approvalNotifyDraft.qqBotAddLink.trim();
+    if (box && link) box.innerHTML = makeQrSvg(link);
+    else if (box && !link) render();
+  });
+  // Switches / mode / reminder persist immediately. Previously they
+  // only changed the in-memory draft until "保存通知接口" was clicked,
+  // so the UI could show QQ on while approval-notify.json (and the
+  // monitor) still had qqEnabled=false. Text fields (URLs/secrets)
+  // still use the explicit save button below.
+  const saveApprovalNotifyPatch = async (
+    patch: Parameters<typeof api.updateApprovalNotify>[0],
+    successMsg: string,
+    rollback: () => void,
+  ) => {
+    const snap = await runAction(() => api.updateApprovalNotify(patch));
+    if (snap) {
+      showToast(successMsg);
+    } else {
+      rollback();
+      render();
+    }
+  };
+  document.getElementById("an-wecom-enabled")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    approvalNotifyDraft.wecomEnabled = checked;
+    void saveApprovalNotifyPatch(
+      { wecomEnabled: checked },
+      checked ? "企业微信审批通知已开启并保存" : "企业微信审批通知已关闭并保存",
+      () => { approvalNotifyDraft.wecomEnabled = null; },
+    );
+  });
+  document.getElementById("an-qq-enabled")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    approvalNotifyDraft.qqEnabled = checked;
+    void saveApprovalNotifyPatch(
+      { qqEnabled: checked },
+      checked ? "QQ 审批通知已开启并保存" : "QQ 审批通知已关闭并保存",
+      () => { approvalNotifyDraft.qqEnabled = null; },
+    );
+  });
+  document.getElementById("an-monitor-account-page")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    approvalNotifyDraft.monitorAccountPage = checked;
+    void saveApprovalNotifyPatch(
+      { monitorAccountPageApprovals: checked },
+      checked
+        ? "监控账号页审批已开启并保存（账号页卡也会推 QQ/企业微信，手机仅显示）"
+        : "监控账号页审批已关闭并保存（只监控群聊/单聊/记忆备份）",
+      () => { approvalNotifyDraft.monitorAccountPage = null; },
+    );
+  });
+  document.getElementById("an-reminder")?.addEventListener("change", (e) => {
+    const value = Number((e.target as HTMLSelectElement).value);
+    approvalNotifyDraft.reminder = value;
+    void saveApprovalNotifyPatch(
+      { reminderMinutes: value },
+      "超时提醒已保存",
+      () => { approvalNotifyDraft.reminder = null; },
+    );
+  });
+  document.getElementById("an-qq-mode")?.addEventListener("change", (e) => {
+    const mode =
+      (e.target as HTMLSelectElement).value === "official" ? "official" : "webhook";
+    approvalNotifyDraft.qqMode = mode;
+    render();
+    void saveApprovalNotifyPatch(
+      { qqMode: mode },
+      "QQ 通知方式已保存",
+      () => { approvalNotifyDraft.qqMode = null; },
+    );
+  });
+  // Fetch the saved add-link / QR image once when the official-bot
+  // section is on screen (values are kept out of the snapshot).
+  if (document.getElementById("an-qqbot-appid") && !qqBotQrCache.loaded && !qqBotQrCache.loading) {
+    qqBotQrCache.loading = true;
+    void api.getQqBotAddQr()
+      .then((qr) => {
+        qqBotQrCache.addLink = qr?.addLink ?? "";
+        qqBotQrCache.qrImageDataUrl = qr?.qrImageDataUrl ?? "";
+      })
+      .catch(() => { /* leave empty; configured-flags still show */ })
+      .finally(() => {
+        qqBotQrCache.loaded = true;
+        qqBotQrCache.loading = false;
+        if (document.getElementById("an-qqbot-appid")) render();
+      });
+  }
+  document.getElementById("btn-an-save")?.addEventListener("click", () => {
+    const patch: Parameters<typeof api.updateApprovalNotify>[0] = {
+      wecomEnabled: approvalNotifyDraft.wecomEnabled
+        ?? (document.getElementById("an-wecom-enabled") as HTMLInputElement)?.checked ?? false,
+      qqEnabled: approvalNotifyDraft.qqEnabled
+        ?? (document.getElementById("an-qq-enabled") as HTMLInputElement)?.checked ?? false,
+      qqMode: approvalNotifyDraft.qqMode ?? snapshot?.approvalNotify?.qqMode ?? "webhook",
+      reminderMinutes: approvalNotifyDraft.reminder
+        ?? Number((document.getElementById("an-reminder") as HTMLSelectElement)?.value ?? 10),
+      monitorAccountPageApprovals: approvalNotifyDraft.monitorAccountPage
+        ?? (document.getElementById("an-monitor-account-page") as HTMLInputElement)?.checked ?? true,
+    };
+    if (approvalNotifyDraft.wecomUrl.trim()) patch.wecomWebhookUrl = approvalNotifyDraft.wecomUrl.trim();
+    if (approvalNotifyDraft.qqUrl.trim()) patch.qqWebhookUrl = approvalNotifyDraft.qqUrl.trim();
+    if (approvalNotifyDraft.qqSecret) patch.qqSecret = approvalNotifyDraft.qqSecret;
+    if (approvalNotifyDraft.qqBotAppId.trim()) patch.qqBotAppId = approvalNotifyDraft.qqBotAppId.trim();
+    if (approvalNotifyDraft.qqBotSecret.trim()) patch.qqBotAppSecret = approvalNotifyDraft.qqBotSecret.trim();
+    if (approvalNotifyDraft.qqBotOpenId.trim()) patch.qqBotOpenId = approvalNotifyDraft.qqBotOpenId.trim();
+    if (approvalNotifyDraft.qqBotAddLink.trim()) patch.qqBotAddLink = approvalNotifyDraft.qqBotAddLink.trim();
+    void runAction(async () => {
+      const snap = await api.updateApprovalNotify(patch);
+      approvalNotifyDraft.wecomUrl = "";
+      approvalNotifyDraft.qqUrl = "";
+      approvalNotifyDraft.qqSecret = "";
+      approvalNotifyDraft.qqBotAppId = "";
+      approvalNotifyDraft.qqBotSecret = "";
+      approvalNotifyDraft.qqBotOpenId = "";
+      approvalNotifyDraft.qqBotAddLink = "";
+      approvalNotifyDraft.qqMode = null;
+      approvalNotifyDraft.wecomEnabled = null;
+      approvalNotifyDraft.qqEnabled = null;
+      approvalNotifyDraft.reminder = null;
+      approvalNotifyDraft.monitorAccountPage = null;
+      qqBotQrCache.loaded = false;
+      showToast("审批通知接口已保存");
+      return snap;
+    });
+  });
+  document.getElementById("btn-an-test-wecom")?.addEventListener("click", () => {
+    void runAction(() => api.testApprovalNotify("wecom"));
+  });
+  document.getElementById("btn-an-test-qq")?.addEventListener("click", () => {
+    void runAction(() => api.testApprovalNotify("qq"));
+  });
+  document.getElementById("btn-an-capture-qqbot")?.addEventListener("click", () => {
+    const listening = snapshot?.approvalNotify?.qqCaptureState === "listening";
+    void runAction(() => api.captureQqBotOpenId(!listening));
+  });
+  document.getElementById("btn-an-import-qqbot-qr")?.addEventListener("click", () => {
+    document.getElementById("an-qqbot-qr-file")?.click();
+  });
+  document.getElementById("an-qqbot-qr-file")?.addEventListener("change", (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast("二维码图片太大了（上限约 2MB），请换一张成员甲点的截图", true);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? "");
+      void runAction(async () => {
+        const snap = await api.updateApprovalNotify({ qqBotQrImageDataUrl: dataUrl });
+        qqBotQrCache.loaded = false;
+        showToast("二维码图片已导入（只存本机），手机 QQ 扫码即可添加机器人");
+        return snap;
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+  document.getElementById("btn-an-clear-qqbot-qr")?.addEventListener("click", () => {
+    if (!confirm("清除已保存的机器人添加链接与二维码图片？")) return;
+    approvalNotifyDraft.qqBotAddLink = "";
+    qqBotQrCache.loaded = false;
+    qqBotQrCache.addLink = "";
+    qqBotQrCache.qrImageDataUrl = "";
+    void runAction(() => api.updateApprovalNotify({ clearQqBotAddQr: true }));
+  });
+  document.getElementById("btn-an-clear-qqbot")?.addEventListener("click", () => {
+    if (!confirm("清除已保存的 QQ 官方机器人 AppID/AppSecret/openid 与添加二维码，并关闭 QQ 通知？通用 webhook 配置不受影响。")) return;
+    qqBotQrCache.loaded = false;
+    qqBotQrCache.addLink = "";
+    qqBotQrCache.qrImageDataUrl = "";
+    void runAction(() => api.updateApprovalNotify({ clearQqBot: true }));
+  });
+  document.getElementById("btn-an-clear-wecom")?.addEventListener("click", () => {
+    if (!confirm("清除已保存的企业微信 webhook 地址并关闭该接口？")) return;
+    void runAction(() => api.updateApprovalNotify({ clearWecom: true }));
+  });
+  document.getElementById("btn-an-clear-qq")?.addEventListener("click", () => {
+    if (!confirm("清除已保存的 QQ webhook 地址与密钥并关闭该接口？官方机器人配置不受影响。")) return;
+    void runAction(() => api.updateApprovalNotify({ clearQq: true }));
+  });
   document.getElementById("set-auto-approve")?.addEventListener("change", (e) => {
     void runAction(() => api.updateSettings({ autoApprove: (e.target as HTMLInputElement).checked }));
   });
@@ -8702,6 +9246,9 @@ function bindEvents(): void {
   });
   document.getElementById("btn-reset-adapters")?.addEventListener("click", () => {
     void runAction(() => api.resetSiteAdapterOverrides());
+  });
+  document.getElementById("btn-open-donate-modal")?.addEventListener("click", () => {
+    void openModal({ kind: "donate" });
   });
 
   const closeCurrentModal = () => {
@@ -8881,6 +9428,61 @@ function bindEvents(): void {
         const name = el.dataset.deviceName || "该设备";
         if (!confirm(`确定撤销「${name}」的远程派活与审批权限吗？撤销后该手机需重新配对。`)) return;
         void runAction(() => api.revokeRelayDevice(el.dataset.revokeDevice!));
+      });
+    });
+    document.getElementById("m-login-sync-device")?.addEventListener("change", (e) => {
+      rm.loginSyncDeviceId = (e.target as HTMLSelectElement).value;
+      render();
+    });
+    document.querySelectorAll<HTMLInputElement>("[data-login-sync-account]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const set = new Set(rm.loginSyncChecked || []);
+        if (el.checked) set.add(el.dataset.loginSyncAccount!);
+        else set.delete(el.dataset.loginSyncAccount!);
+        rm.loginSyncChecked = [...set];
+        render();
+      });
+    });
+    document.getElementById("btn-create-login-sync")?.addEventListener("click", () => {
+      const deviceId = (document.getElementById("m-login-sync-device") as HTMLSelectElement | null)?.value || rm.loginSyncDeviceId || "";
+      const accountIds = rm.loginSyncChecked || [];
+      const aliases = (snapshot?.accounts || [])
+        .filter((a) => accountIds.includes(a.id)).map((a) => a.alias).join("、");
+      const deviceName = (snapshot?.settings.relay?.devices || [])
+        .find((d) => d.deviceId === deviceId)?.deviceName || "已绑定手机";
+      if (!deviceId || !accountIds.length) return;
+      if (!confirm(
+        `确认把以下账号的登录态同步到手机「${deviceName}」？\n\n${aliases}\n\n` +
+        "风险：同步后手机持有这些账号的登录钥匙；双设备同时在线可能触发平台风控；" +
+        "手机丢失/被盗时，拿到手机的人可能直接进入这些账号。\n\n" +
+        "仅经局域网加密通道一次性传输，公网中继不传 Cookie。确认后请在 5 分钟内在手机设置里点「接收同步登录态」。"
+      )) return;
+      void runAction(
+        () => api.createLoginSyncOffer({ deviceId, accountIds }),
+        "已准备同步，请在手机上接收"
+      );
+    });
+    document.getElementById("btn-cancel-login-sync")?.addEventListener("click", () => {
+      void runAction(() => api.cancelLoginSyncOffer());
+    });
+    document.querySelectorAll<HTMLElement>("[data-phone-logout]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const alias = el.dataset.alias || "该账号";
+        if (!confirm(`让手机登出「${alias}」？\n\n只清除手机本机保存的同步登录态，不注销账号本身、不影响 Mac 登录。手机离线时排队，下次连接执行。`)) return;
+        void runAction(
+          () => api.requestPhoneLogout({ deviceId: el.dataset.deviceId!, accountId: el.dataset.phoneLogout! }),
+          "登出指令已下发"
+        );
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-phone-logout-all]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const name = el.dataset.deviceName || "该手机";
+        if (!confirm(`让「${name}」上全部已同步账号登出？\n\n只清除手机本机登录态，不影响 Mac 登录。手机离线时排队执行。`)) return;
+        void runAction(
+          () => api.requestPhoneLogout({ deviceId: el.dataset.phoneLogoutAll!, all: true }),
+          "全部登出指令已下发"
+        );
       });
     });
   }
@@ -9648,6 +10250,35 @@ function setupNativeWindowInteractions(): void {
     void api.toggleWindowZoom();
   });
 
+  document.addEventListener("pointerdown", (e) => {
+    const el = e.target instanceof HTMLElement ? e.target.closest("select") : null;
+    if (el && !(el as HTMLSelectElement).disabled) {
+      beginSelectInteraction(el.id || "__select");
+    } else if (selectMenuOpenId) {
+      endSelectInteraction(50);
+    }
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    const el = e.target instanceof HTMLElement ? e.target.closest("select") : null;
+    if (el && [" ", "Enter", "ArrowDown", "ArrowUp"].includes(e.key)) {
+      beginSelectInteraction(el.id || "__select");
+    } else if (e.key === "Escape" && selectMenuOpenId) {
+      endSelectInteraction(50);
+    }
+  }, true);
+  document.addEventListener("change", (e) => {
+    if (e.target instanceof HTMLSelectElement) endSelectInteraction(400);
+  }, true);
+  document.addEventListener("focusout", (e) => {
+    // Ignore a focusout fired by the menu opening itself; a real
+    // dismissal/blur happens well after the menu has been open.
+    if (e.target instanceof HTMLSelectElement && selectMenuOpenId
+        && Date.now() - selectMenuOpenedAtMs > 600) {
+      endSelectInteraction(50);
+    }
+  }, true);
+  window.addEventListener("blur", () => endSelectInteraction(0));
+
   document.addEventListener("compositionstart", () => {
     isImeComposing = true;
   });
@@ -9746,8 +10377,7 @@ function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
   const nextUpd = next.updateState;
   if (!prevUpd || !nextUpd) return false;
   const bothUpdating =
-    (prevUpd.status === "downloading" || prevUpd.status === "installing") &&
-    (nextUpd.status === "downloading" || nextUpd.status === "installing");
+    prevUpd.status === "downloading" && nextUpd.status === "downloading";
   if (!bothUpdating) return false;
   if (snapshot?.activeSection !== next.activeSection) return false;
   if (snapshot?.notice !== next.notice) return false;
@@ -9763,7 +10393,7 @@ function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
     el.textContent = `${pct}%`;
   });
   document.querySelectorAll<HTMLElement>("[data-upd-progress-msg]").forEach((el) => {
-    el.textContent = nextUpd.message || "正在自动更新…";
+    el.textContent = nextUpd.message || "正在下载更新包…";
   });
   const updatingLabel = bi("更新中", "Updating");
   const topPill = document.getElementById("btn-open-update-modal");

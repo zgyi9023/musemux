@@ -68,6 +68,9 @@ swiftc -O \
   "$ROOT_DIR/macos/Sources/MuseCodeProxy.swift" \
   "$ROOT_DIR/macos/Sources/DispatchApi.swift" \
   "$ROOT_DIR/macos/Sources/DispatchApiController.swift" \
+  "$ROOT_DIR/macos/Sources/ApprovalNotify.swift" \
+  "$ROOT_DIR/macos/Sources/QQBotNotify.swift" \
+  "$ROOT_DIR/macos/Sources/ApprovalNotifyController.swift" \
   "$ROOT_DIR/macos/Sources/AppController.swift" \
   "$ROOT_DIR/macos/Sources/main.swift" \
   -o "$MACOS_DIR/MuseMux"

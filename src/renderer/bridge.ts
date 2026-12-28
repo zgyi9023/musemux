@@ -182,6 +182,13 @@ export interface MuseDesktopApi {
     chatId: string;
     model: string | null;
   }) => Promise<ManagerSnapshot>;
+  setChatIsolation: (payload: {
+    kind: "group" | "direct";
+    id: string;
+    sync?: boolean;
+    isolated?: boolean;
+    deleteRemoteCopy?: boolean;
+  }) => Promise<ManagerSnapshot>;
   sendDirectMessage: (payload: {
     chatId: string;
     content: string;
@@ -279,6 +286,28 @@ export interface MuseDesktopApi {
   saveSiteAdapterOverrides: (rawJson: string) => Promise<ManagerSnapshot>;
   resetSiteAdapterOverrides: () => Promise<ManagerSnapshot>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<ManagerSnapshot>;
+  updateApprovalNotify: (patch: {
+    wecomEnabled?: boolean;
+    qqEnabled?: boolean;
+    reminderMinutes?: number;
+    monitorAccountPageApprovals?: boolean;
+    wecomWebhookUrl?: string;
+    qqWebhookUrl?: string;
+    qqSecret?: string;
+    clearWecom?: boolean;
+    clearQq?: boolean;
+    qqMode?: "official" | "webhook";
+    qqBotAppId?: string;
+    qqBotAppSecret?: string;
+    qqBotOpenId?: string;
+    qqBotAddLink?: string;
+    qqBotQrImageDataUrl?: string;
+    clearQqBotAddQr?: boolean;
+    clearQqBot?: boolean;
+  }) => Promise<ManagerSnapshot>;
+  testApprovalNotify: (channel: "wecom" | "qq") => Promise<ManagerSnapshot>;
+  captureQqBotOpenId: (start: boolean) => Promise<ManagerSnapshot>;
+  getQqBotAddQr: () => Promise<{ addLink: string; qrImageDataUrl: string }>;
 
   exportEncryptedBackup: (
     passphrase: string
@@ -355,6 +384,16 @@ export interface MuseDesktopApi {
   confirmRelayPairing: () => Promise<ManagerSnapshot>;
   rejectRelayPairing: () => Promise<ManagerSnapshot>;
   revokeRelayDevice: (deviceId: string) => Promise<ManagerSnapshot>;
+  createLoginSyncOffer: (payload: {
+    deviceId: string;
+    accountIds: string[];
+  }) => Promise<ManagerSnapshot>;
+  cancelLoginSyncOffer: () => Promise<ManagerSnapshot>;
+  requestPhoneLogout: (payload: {
+    deviceId: string;
+    accountId?: string;
+    all?: boolean;
+  }) => Promise<ManagerSnapshot>;
 
   saveRelayVaultConfig: (config: RelayVaultConfig) => Promise<ManagerSnapshot>;
   pickRelayVaultFolder: () => Promise<{ path: string | null }>;
@@ -502,6 +541,7 @@ export function createNativeMuseApi(): MuseDesktopApi {
     selectDirectChat: (id) => invoke("selectDirectChat", id),
     deleteDirectChat: (id) => invoke("deleteDirectChat", id),
     setDirectChatModel: (payload) => invoke("setDirectChatModel", payload),
+    setChatIsolation: (payload) => invoke("setChatIsolation", payload),
     sendDirectMessage: (payload) => invoke("sendDirectMessage", payload),
     stopDirectChat: (id) => invoke("stopDirectChat", id),
     setGroupMemberModel: (payload) => invoke("setGroupMemberModel", payload),
@@ -542,6 +582,10 @@ export function createNativeMuseApi(): MuseDesktopApi {
     saveSiteAdapterOverrides: (rawJson) => invoke("saveSiteAdapterOverrides", rawJson),
     resetSiteAdapterOverrides: () => invoke("resetSiteAdapterOverrides"),
     updateSettings: (patch) => invoke("updateSettings", patch),
+    updateApprovalNotify: (patch) => invoke("updateApprovalNotify", patch),
+    testApprovalNotify: (channel) => invoke("testApprovalNotify", channel),
+    captureQqBotOpenId: (start) => invoke("captureQqBotOpenId", start),
+    getQqBotAddQr: () => invoke("getQqBotAddQr"),
 
     exportEncryptedBackup: (passphrase) => invoke("exportEncryptedBackup", passphrase),
     importEncryptedBackup: (passphrase) => invoke("importEncryptedBackup", passphrase),
@@ -579,6 +623,9 @@ export function createNativeMuseApi(): MuseDesktopApi {
     confirmRelayPairing: () => invoke("confirmRelayPairing"),
     rejectRelayPairing: () => invoke("rejectRelayPairing"),
     revokeRelayDevice: (deviceId) => invoke("revokeRelayDevice", deviceId),
+    createLoginSyncOffer: (payload) => invoke("createLoginSyncOffer", payload),
+    cancelLoginSyncOffer: () => invoke("cancelLoginSyncOffer"),
+    requestPhoneLogout: (payload) => invoke("requestPhoneLogout", payload),
 
     saveRelayVaultConfig: (config) => invoke("saveRelayVaultConfig", config),
     pickRelayVaultFolder: () => invoke("pickRelayVaultFolder"),

@@ -218,6 +218,24 @@ object RemoteCrypto {
     ): String =
         "$PROTOCOL_PREFIX/welcome\n$roomId\n$hostDeviceId\n$hostIdPub\n$ephPub\n$nonceH\n$ts"
 
+    /** 1.13.7 login-sync pull (LAN E2E only), signed fresh nonce. */
+    fun loginSyncPullSignText(deviceId: String, nonce: String, ts: Long): String =
+        "$PROTOCOL_PREFIX/login-sync-pull\n$deviceId\n$nonce\n$ts"
+
+    /** 1.13.7 Mac phone-logout command (host-signed, no cookie). */
+    fun loginSyncLogoutSignText(
+        deviceId: String, commandId: String, accountId: String,
+        requestedAtMs: Long,
+    ): String =
+        "$PROTOCOL_PREFIX/login-sync-logout\n$deviceId\n$commandId\n$accountId\n$requestedAtMs"
+
+    /** 1.13.7 ack after executing a phone-logout command. */
+    fun loginSyncLogoutAckSignText(
+        deviceId: String, commandId: String, accountId: String,
+        nonce: String, ts: Long,
+    ): String =
+        "$PROTOCOL_PREFIX/login-sync-logout-ack\n$deviceId\n$commandId\n$accountId\n$nonce\n$ts"
+
     /** ECDSA-P256-SHA256, ASN.1 DER output (matches CryptoKit derRepresentation). */
     fun sign(privateKey: PrivateKey, text: String): ByteArray =
         Signature.getInstance("SHA256withECDSA").apply {

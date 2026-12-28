@@ -440,6 +440,11 @@ export interface DirectChatRecord {
   /** Remembered model for this conversation (API/CLI; Muse = default). */
   model?: string | null;
   messages: GroupChatMessage[];
+  /** 1.13.8 per-chat isolation switches. */
+  syncToOtherDevices?: boolean;
+  memoryIsolated?: boolean;
+  remoteCopyDeletePending?: boolean;
+  isolationEpoch?: number;
 }
 
 export interface GroupChatRecord {
@@ -462,6 +467,10 @@ export interface GroupChatRecord {
   briefAcks?: GroupBriefAck[];
   /** P1 per-member model choice in this group (item 7). */
   memberModels?: GroupMemberModel[];
+  /** 1.13.8 per-chat isolation switches. */
+  syncToOtherDevices?: boolean;
+  memoryIsolated?: boolean;
+  remoteCopyDeletePending?: boolean;
 }
 
 export interface GroupMemberModel {
@@ -655,7 +664,7 @@ export type UpdateStatusKind =
   | "available"
   | "up_to_date"
   | "downloading"
-  | "installing"
+  | "downloaded"
   | "error";
 
 export interface UpdateState {
@@ -810,6 +819,68 @@ export interface ManagerSnapshot {
   memoryBackups?: MemoryBackupMeta[];
   memoryBackupState?: MemoryBackupStateInfo;
   approvalAudit?: ApprovalAuditRecord[];
+  /** 1.13.7 login-sync audit + synced registry (no cookie data). */
+  loginSyncAudit?: LoginSyncAuditRecord[];
+  syncedLogins?: SyncedLoginRecord[];
+  loginSyncOffer?: LoginSyncOfferInfo | null;
+  /** Approval-notify config, masked (never URLs/secrets/AppSecret). */
+  approvalNotify?: ApprovalNotifyState;
+}
+
+export interface LoginSyncAuditRecord {
+  id: string;
+  atMs: number;
+  action: string;
+  deviceId: string;
+  deviceName: string;
+  accountAliases: string[];
+  cookieCount: number;
+  detail: string;
+}
+
+export interface SyncedLoginRecord {
+  deviceId: string;
+  deviceName: string;
+  accountId: string;
+  accountAlias: string;
+  syncedAtMs: number;
+  cookieCount: number;
+  status: "active" | "logout_pending" | "logged_out" | string;
+  logoutCommandId?: string | null;
+  logoutRequestedAtMs?: number | null;
+  loggedOutAtMs?: number | null;
+}
+
+export interface LoginSyncOfferInfo {
+  deviceId: string;
+  deviceName: string;
+  accountAliases: string[];
+  expiresAtMs: number;
+}
+
+/** Masked approval-notification state from the Mac host. */
+export interface ApprovalNotifyState {
+  wecomEnabled: boolean;
+  wecomConfigured: boolean;
+  qqEnabled: boolean;
+  qqConfigured: boolean;
+  qqSecretConfigured: boolean;
+  /** 1.13.2 QQ transport: official bot vs legacy generic webhook. */
+  qqMode?: "official" | "webhook";
+  qqBotAppIdConfigured?: boolean;
+  qqBotSecretConfigured?: boolean;
+  qqBotOpenIdConfigured?: boolean;
+  qqBotConfigured?: boolean;
+  qqCaptureState?: "idle" | "listening" | "captured" | "error";
+  qqCaptureMessage?: string | null;
+  qqBotAddLinkConfigured?: boolean;
+  qqBotQrImageConfigured?: boolean;
+  reminderMinutes: number;
+  /** 1.13.9 account-page approval monitor (default on). */
+  monitorAccountPageApprovals?: boolean;
+  accountPagePendingCount?: number;
+  lastResult?: string | null;
+  lastResultAtMs?: number | null;
 }
 
 /** Memory backup version metadata shown in the UI. */

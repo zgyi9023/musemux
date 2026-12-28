@@ -45,11 +45,18 @@ class RemoteKeepAliveService : Service() {
     private fun buildNotification(): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Silent low-importance channel, deliberately separate from
+            // the high-importance approval channel: the resident
+            // keep-alive notice must never buzz or peek.
             val channel = NotificationChannel(
-                CHANNEL_ID, "远程控制连接", NotificationManager.IMPORTANCE_LOW,
+                CHANNEL_ID, "保活连接（静默）", NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "保持与 Mac 的远程派活与审批连接"
+                description = "保持与 Mac 的远程派活与审批连接；静默常驻，不响铃不振动"
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             manager?.createNotificationChannel(channel)
         }
@@ -66,6 +73,8 @@ class RemoteKeepAliveService : Service() {
             .setContentTitle("MuseMux 远程控制已连接")
             .setContentText("保持与 Mac 的派活与审批连接，点击查看状态")
             .setOngoing(true)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(pendingIntent)
             .build()
@@ -76,6 +85,7 @@ class RemoteKeepAliveService : Service() {
         const val NOTIFICATION_ID = 7101
         const val EXTRA_OPEN_REMOTE = "extra_open_remote"
         const val EXTRA_OPEN_APPROVALS = "extra_open_approvals"
+        const val EXTRA_APPROVAL_CARD_ID = "extra_approval_card_id"
 
         /** Process-local running flag for the keep-alive guide check.
          *  There is no reliable public API to query another component's

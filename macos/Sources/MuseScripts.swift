@@ -1061,8 +1061,75 @@ enum MuseScripts {
           }
           return false;
         };
+        // 1.13.9 account-page monitor: read-only detail (summary +
+        // option labels) for the pending card, if any. Never clicks.
+        // Strict pass mirrors hasPendingApproval; a looser pass then
+        // covers inline cards in hidden/suspended WebViews, where
+        // offsetParent-based visibility fails but the card is still
+        // in the DOM awaiting a decision. Prompt text + an
+        // approve/reject button pair are always required.
+        const pendingApprovalDetail = () => {
+          try {
+            const cleanTxt = (t) => (t || '').replace(/\s+/g, ' ').trim();
+            const optLabels = (btns) => {
+              const out = [];
+              for (const b of btns) {
+                const lbl = cleanTxt(getLbl(b)).slice(0, 60);
+                if (lbl && !out.includes(lbl)) out.push(lbl);
+                if (out.length >= 8) break;
+              }
+              return out;
+            };
+            const looseVisible = (el) => {
+              if (!el || !el.isConnected || el.hidden) return false;
+              if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+              try {
+                const st = getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') return false;
+                if (parseFloat(st.opacity) === 0) return false;
+              } catch (_) {}
+              return true;
+            };
+            const scopes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]');
+            for (const box of scopes) {
+              if (!looseVisible(box)) continue;
+              const txt = cleanTxt(box.textContent);
+              if (!txt || txt.length > 4000 || !PROMPT_RE.test(txt)) continue;
+              const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && looseVisible(b));
+              if (btns.some((b) => APPROVE_BTN_RE.test(getLbl(b))) && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+                return { pending: true, summary: txt.slice(0, 300), options: optLabels(btns), source: 'dialog' };
+              }
+            }
+            const mainEl = document.querySelector('main, [role="main"]') || document.body;
+            if (mainEl) {
+              const allBtns = Array.from(mainEl.querySelectorAll('button, [role="button"]'));
+              const tailBtns = allBtns.length > 24 ? allBtns.slice(-24) : allBtns;
+              const approveBtns = tailBtns.filter((b) => !b.disabled && looseVisible(b) && APPROVE_BTN_RE.test(getLbl(b)));
+              for (const ab of approveBtns) {
+                let parent = ab.parentElement;
+                for (let depth = 0; depth < 7 && parent && parent !== mainEl; depth++) {
+                  const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && looseVisible(b));
+                  if (siblingBtns.length <= 10 && siblingBtns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+                    const ctxTxt = cleanTxt(parent.textContent);
+                    if (ctxTxt.length > 0 && ctxTxt.length <= 4000 && PROMPT_RE.test(ctxTxt)) {
+                      return { pending: true, summary: ctxTxt.slice(0, 300), options: optLabels(siblingBtns), source: 'inline' };
+                    }
+                  }
+                  parent = parent.parentElement;
+                }
+              }
+            }
+            if (hasPendingApproval()) {
+              return { pending: true, summary: '', options: [], source: 'detected' };
+            }
+            return { pending: false, summary: '', options: [], source: 'none' };
+          } catch (_) {
+            return { pending: false, summary: '', options: [], source: 'error' };
+          }
+        };
         window.__museFindAuthPrompt = findApprovalTarget;
         window.__museHasPendingApproval = hasPendingApproval;
+        window.__musePendingApprovalDetail = pendingApprovalDetail;
         window.__museScanAutoApprove = () => {
           if (window.__museAutoApprove !== true) return false;
           const btn = findApprovalTarget();
@@ -1425,6 +1492,50 @@ enum MuseScripts {
   })();
   """#
 
+  /// 1.13.9 account-page approval probe (read-only, never clicks):
+  /// JSON {pending, summary, options, source, title, host, path}.
+  /// Path stays in Mac memory only (cold-wake reload target). Falls
+  /// back to the boolean detector on pages loaded before the detail
+  /// helper existed; summary/options are then empty and the notice
+  /// degrades to account + 待批. Title is the page/container label
+  /// only — no URL/path is returned, so nothing link-like can leak
+  /// into notifications or logs.
+  static let accountApprovalProbeJs: String = #"""
+  (() => {
+    try {
+      let detail = null;
+      if (typeof window.__musePendingApprovalDetail === 'function') {
+        detail = window.__musePendingApprovalDetail();
+      }
+      if (!detail || typeof detail.pending !== 'boolean') {
+        const pending = Boolean(
+          typeof window.__museHasPendingApproval === 'function'
+            && window.__museHasPendingApproval());
+        detail = {
+          pending,
+          summary: '',
+          options: [],
+          source: pending ? 'detected' : 'none',
+        };
+      }
+      return JSON.stringify({
+        pending: Boolean(detail.pending),
+        summary: String(detail.summary || '').slice(0, 300),
+        options: Array.isArray(detail.options)
+          ? detail.options.slice(0, 8).map((o) => String(o).slice(0, 60))
+          : [],
+        source: String(detail.source || 'none'),
+        title: String(document.title || '').slice(0, 80),
+        host: String(location.hostname || '').toLowerCase(),
+        path: String(location.pathname || '/').slice(0, 200),
+        readyState: String(document.readyState || ''),
+      });
+    } catch (_) {
+      return JSON.stringify({ pending: false, summary: '', options: [], source: 'error', title: '', host: '', path: '', readyState: '' });
+    }
+  })();
+  """#
+
   /// Lightweight (<0.5ms) reflow & visibility nudge when a hidden warm WKWebView returns
   /// to foreground or closes a file upload panel, preventing WebKit / ResizeObserver / composer
   /// quote & attachment preview strips from staying stuck collapsed.
@@ -1460,7 +1571,15 @@ enum MuseScripts {
     let aJson = jsonString(adapter)
     let jJson = jsonString(jobId)
     let pJson = jsonString(promptText)
-    let attJson = jsonString(attachments)
+    // Never embed Mac-local paths/hashes in page JS (1.13.9 audit:
+    // P1 localPath attachments previously rode along in this JSON).
+    let domAttachments = attachments.map { att -> GroupChatAttachment in
+      var copy = att
+      copy.localPath = nil
+      copy.sha256 = nil
+      return copy
+    }
+    let attJson = jsonString(domAttachments)
     let deferJson = deferSubmit ? "true" : "false"
     return """
     (() => {
@@ -1744,7 +1863,9 @@ enum MuseScripts {
             '[data-testid*="attachment" i] img', '[data-testid*="upload" i] img',
             '[class*="attachment" i] img', '[class*="upload-preview" i] img',
             'button[aria-label*="移除附件"]', 'button[aria-label*="删除附件"]',
-            'button[aria-label*="Remove attachment" i]', 'button[aria-label*="remove file" i]'
+            'button[aria-label*="Remove attachment" i]', 'button[aria-label*="remove file" i]',
+            '[data-testid*="attachment" i]', '[class*="attachment-chip" i]',
+            '[class*="file-chip" i]', '[class*="upload-item" i]'
           ];
           for (const sel of sels) {
             try { for (const el of scope.querySelectorAll(sel)) { if (isVis(el, 8, 8)) seen.add(el); } } catch (_) {}
@@ -1761,14 +1882,14 @@ enum MuseScripts {
             for (let ai = 0; ai < attachments.length && ai < 4; ai++) {
               try {
                 const att = attachments[ai];
-                if (!att || typeof att.dataUrl !== 'string' || !/^data:image\\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(att.dataUrl)) continue;
+                if (!att || typeof att.dataUrl !== 'string' || !/^data:[a-z0-9.+-]+\\/[a-z0-9.+-]+;base64,/i.test(att.dataUrl)) continue;
                 const comma = att.dataUrl.indexOf(',');
                 if (comma < 0) continue;
                 const bstr = atob(att.dataUrl.slice(comma + 1));
                 const u8 = new Uint8Array(bstr.length);
                 for (let bi = 0; bi < bstr.length; bi++) u8[bi] = bstr.charCodeAt(bi);
-                const mime = att.mimeType || 'image/png';
-                const fname = att.name || ('image-' + (ai + 1) + '.png');
+                const mime = att.mimeType || 'application/octet-stream';
+                const fname = att.name || ('attachment-' + (ai + 1));
                 dt.items.add(new File([u8], fname, { type: mime }));
               } catch (_) {}
             }

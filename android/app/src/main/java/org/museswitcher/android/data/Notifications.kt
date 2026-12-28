@@ -26,14 +26,17 @@ object MuseNotificationHelper {
     fun ensureChannel(context: Context, isEn: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val name = if (isEn) "Muse Task & Approval Alerts" else "Muse 回复完成与权限提醒"
+        // Task-completion channel only; approvals live on their own
+        // high-importance channel below so the two can be tuned apart.
+        val name = if (isEn) "Task Completion" else "任务完成提醒"
         val desc = if (isEn) {
-            "Notifies when a Muse account finishes responding or needs tool approval."
+            "Notifies when a Muse account finishes responding."
         } else {
-            "后台 Muse 账号回答完成或需要批准工具权限时发送提醒"
+            "后台 Muse 账号回答完成时发送提醒（审批提醒在「审批通知」渠道）"
         }
         val ch = NotificationChannel(CHANNEL_ID, name, NotificationManager.IMPORTANCE_DEFAULT).apply {
             description = desc
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
         }
         nm.createNotificationChannel(ch)
     }
@@ -54,7 +57,9 @@ object MuseNotificationHelper {
         isEn: Boolean,
     ) {
         if (!hasNotificationPermission(context)) return
-        ensureChannel(context, isEn)
+        // Approvals must not ride the default-importance task channel:
+        // route them to the dedicated high-importance approval channel.
+        if (isApproval) ensureApprovalChannel(context, isEn) else ensureChannel(context, isEn)
         val title = if (isApproval) {
             if (isEn) "$alias needs permission approval" else "「$alias」等待批准工具权限"
         } else {
@@ -73,17 +78,101 @@ object MuseNotificationHelper {
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val pendingIntent = PendingIntent.getActivity(context, reqCode, intent, piFlags)
 
-        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+        val notif = NotificationCompat.Builder(
+            context, if (isApproval) APPROVAL_CHANNEL_ID else CHANNEL_ID,
+        )
             .setSmallIcon(R.drawable.ic_stat_muse)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setPriority(
+                if (isApproval) NotificationCompat.PRIORITY_HIGH
+                else NotificationCompat.PRIORITY_DEFAULT,
+            )
+            .setCategory(
+                if (isApproval) NotificationCompat.CATEGORY_CALL
+                else NotificationCompat.CATEGORY_STATUS,
+            )
+            .setVisibility(
+                if (isApproval) NotificationCompat.VISIBILITY_PUBLIC
+                else NotificationCompat.VISIBILITY_PRIVATE,
+            )
             .setContentIntent(pendingIntent)
             .build()
 
         try {
             NotificationManagerCompat.from(context).notify(reqCode, notif)
+        } catch (_: SecurityException) {
+            // Permission revoked at runtime
+        }
+    }
+
+    const val UPDATE_CHANNEL_ID = "musemux_updates"
+    const val EXTRA_OPEN_UPDATE = "extra_open_update"
+    private const val UPDATE_NOTIFICATION_ID = 0x4D555044 // "MUPD"
+
+    /** Dedicated low-importance channel for version-update notices
+     *  (1.13.2) — deliberately separate from the high-importance
+     *  approval channel so update pushes never look like approvals. */
+    fun ensureUpdateChannel(context: Context, isEn: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? NotificationManager ?: return
+        val name = if (isEn) "Version Updates" else "版本更新"
+        val desc = if (isEn) {
+            "Low-key notice when a new MuseMux release is available. " +
+                "Nothing installs automatically."
+        } else {
+            "有新版本时低打扰提醒一次；不会自动下载或安装，点开后由你确认。"
+        }
+        val ch = NotificationChannel(
+            UPDATE_CHANNEL_ID, name, NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = desc
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+        }
+        nm.createNotificationChannel(ch)
+    }
+
+    /** One notice per new version (caller dedupes via the daily
+     *  cache). Tap opens MuseMux on the update card; downloading
+     *  still needs the user's tap + system install confirmation. */
+    fun notifyUpdateAvailable(
+        context: Context,
+        versionTag: String,
+        summary: String,
+        isEn: Boolean,
+    ) {
+        if (!hasNotificationPermission(context)) return
+        ensureUpdateChannel(context, isEn)
+        val title = if (isEn) "MuseMux $versionTag available"
+            else "MuseMux 有新版本 $versionTag"
+        val body = summary.ifBlank {
+            if (isEn) "Tap to view release notes. Nothing installs automatically."
+            else "点开查看更新要点；不会自动安装，下载后走系统安装确认。"
+        }
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_UPDATE, true)
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = PendingIntent.getActivity(
+            context, UPDATE_NOTIFICATION_ID, intent, piFlags,
+        )
+        val notif = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_muse)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pendingIntent)
+            .build()
+        try {
+            NotificationManagerCompat.from(context)
+                .notify(UPDATE_NOTIFICATION_ID, notif)
         } catch (_: SecurityException) {
             // Permission revoked at runtime
         }
@@ -97,17 +186,24 @@ object MuseNotificationHelper {
     fun ensureApprovalChannel(context: Context, isEn: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val name = if (isEn) "Approval Requests" else "待审批确认卡"
+        val name = if (isEn) "Approval Notifications" else "审批通知"
         val desc = if (isEn) {
-            "Alerts when a Mac confirmation card needs your approval."
+            "High-importance alerts when a confirmation card needs your approval. " +
+                "Sound, vibration, heads-up and lock-screen visibility are tunable here, " +
+                "independently of task-completion and keep-alive notifications."
         } else {
-            "Mac 上有确认卡等待你审批时提醒"
+            "有确认卡等待你审批时高重要性提醒；铃声、振动、悬浮与锁屏可见可在此单独调整，" +
+                "与任务完成、保活常驻通知互不影响"
         }
         val ch = NotificationChannel(
             APPROVAL_CHANNEL_ID, name, NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = desc
             enableVibration(true)
+            vibrationPattern = longArrayOf(0, 250, 120, 250)
+            enableLights(true)
+            setShowBadge(true)
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
                 null,
@@ -157,6 +253,10 @@ object MuseNotificationHelper {
                 org.museswitcher.android.data.remote.RemoteKeepAliveService.EXTRA_OPEN_APPROVALS,
                 true,
             )
+            putExtra(
+                org.museswitcher.android.data.remote.RemoteKeepAliveService.EXTRA_APPROVAL_CARD_ID,
+                card.cardId,
+            )
         }
         val pendingIntent = PendingIntent.getActivity(
             context, approvalNotificationId(card.cardId), intent,
@@ -170,6 +270,7 @@ object MuseNotificationHelper {
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
             .setContentIntent(pendingIntent)
             .build()
@@ -178,6 +279,66 @@ object MuseNotificationHelper {
                 .notify(approvalNotificationId(card.cardId), notif)
         } catch (_: SecurityException) {
             // Permission revoked at runtime
+        }
+    }
+
+    /** Current system importance of the approval channel, or null when
+     *  the channel does not exist yet / pre-O. IMPORTANCE_NONE means the
+     *  user muted the channel in system settings. */
+    fun approvalChannelImportance(context: Context): Int? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+            as? NotificationManager ?: return null
+        return nm.getNotificationChannel(APPROVAL_CHANNEL_ID)?.importance
+    }
+
+    /** Post a clearly-labelled test alert on the approval channel so the
+     *  user can verify heads-up/sound/vibration/lock-screen behaviour.
+     *  Returns false when notification permission is missing. */
+    fun notifyTestApproval(context: Context, isEn: Boolean): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        ensureApprovalChannel(context, isEn)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(
+                org.museswitcher.android.data.remote.RemoteKeepAliveService.EXTRA_OPEN_REMOTE,
+                true,
+            )
+            putExtra(
+                org.museswitcher.android.data.remote.RemoteKeepAliveService.EXTRA_OPEN_APPROVALS,
+                true,
+            )
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context, 7199, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, APPROVAL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_muse)
+            .setContentTitle(
+                if (isEn) "Approval notification test" else "审批通知测试",
+            )
+            .setContentText(
+                if (isEn) {
+                    "This is how approval alerts appear (heads-up, sound, vibration)."
+                } else {
+                    "这就是审批提醒的样子（悬浮、声音、振动）；真实确认卡会显示成员与摘要。"
+                },
+            )
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(
+                NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE,
+            )
+            .setContentIntent(pendingIntent)
+            .build()
+        return try {
+            NotificationManagerCompat.from(context).notify(7199, notif)
+            true
+        } catch (_: SecurityException) {
+            false
         }
     }
 }

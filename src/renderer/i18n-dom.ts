@@ -393,7 +393,7 @@ const EXACT_PHRASES: Record<string, string> = {
     "e.g. wss://musemux-relay.your-name.workers.dev",
   "把终端的报错信息（如 ✘ [ERROR] ...）或部署后打印的网址整段粘贴到这里…":
     "Paste terminal error output or deployed Worker URL here…",
-  "例如 Muse 主号 / work@gmail.com": "e.g. Primary Muse / work@gmail.com",
+  "例如 Muse 主账号 / work@gmail.com": "e.g. Primary Muse / work@gmail.com",
   "留空则重新从 Meta 账户中心自动识别": "Leave blank to auto-detect from Meta Account Center",
   "如：Plus 订阅 / 备用号": "e.g. Pro account / backup",
   "例如：主力, 调研, 免费备用": "e.g. primary, research, backup",

@@ -150,6 +150,45 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     return state
   }
 
+  return updateStateFromReleaseData(
+    data, currentVersion: currentVersion, checkedAtMs: state.checkedAtMs)
+}
+
+/// Accurate three-state wording: newer / equal / local ahead of the
+/// public release (never suggest a downgrade).
+func updateCheckMessage(currentVersion: String, latestVersion: String) -> String {
+  let cmp = compareSemver(currentVersion, latestVersion)
+  if cmp < 0 { return "发现新版本 v\(latestVersion)（当前 v\(currentVersion)）" }
+  if cmp > 0 {
+    return "当前 v\(currentVersion) 高于公开最新 v\(latestVersion)，已是最新，不会降级"
+  }
+  return "当前已是最新版本（v\(currentVersion)）"
+}
+
+/// Recompute hasUpdate/message for a cached result against the
+/// running version (the app may have been upgraded since caching).
+func refreshedUpdateState(_ cached: UpdateState, currentVersion: String) -> UpdateState {
+  var state = cached
+  state.currentVersion = currentVersion
+  guard let latest = cached.latestVersion, cached.status != "error" else {
+    return state
+  }
+  let hasUpdate = compareSemver(currentVersion, latest) < 0
+  state.hasUpdate = hasUpdate
+  if state.status != "downloading" && state.status != "downloaded" {
+    state.status = hasUpdate ? "available" : "up_to_date"
+    state.message = updateCheckMessage(
+      currentVersion: currentVersion, latestVersion: latest)
+  }
+  return state
+}
+
+/// Pure Release-JSON -> UpdateState mapping (mock-testable).
+func updateStateFromReleaseData(
+  _ data: Data, currentVersion: String, checkedAtMs: Int64?
+) -> UpdateState {
+  var state = UpdateState.initial(currentVersion: currentVersion)
+  state.checkedAtMs = checkedAtMs
   do {
     guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let tagName = obj["tag_name"] as? String else {
@@ -170,7 +209,7 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     var assetSha256: String? = nil
 
     if let assets = obj["assets"] as? [[String: Any]] {
-      // Prefer macOS arm64 .zip for seamless in-place ditto auto-update
+      // Prefer the macOS arm64 .zip asset for manual replacement
       let zipAsset = assets.first(where: {
         let n = (($0["name"] as? String) ?? "").lowercased()
         return n.hasSuffix(".zip") && (n.contains("arm64") || n.contains("macos"))
@@ -191,7 +230,8 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
       }
     }
 
-    let hasUpdate = compareSemver(currentVersion, latest) < 0
+    let cmp = compareSemver(currentVersion, latest)
+    let hasUpdate = cmp < 0
     state.latestVersion = latest
     state.hasUpdate = hasUpdate
     state.releaseTitle = releaseTitle
@@ -203,12 +243,46 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     state.assetSha256 = assetSha256
     state.publishedAt = publishedAt
     state.status = hasUpdate ? "available" : "up_to_date"
-    state.message = hasUpdate ? "发现新版本 v\(latest)" : "当前已是最新版本（v\(currentVersion)）"
+    state.message = updateCheckMessage(
+      currentVersion: currentVersion, latestVersion: latest)
     return state
   } catch {
     state.status = "error"
     state.message = "解析更新信息失败：\(error.localizedDescription)"
     return state
+  }
+}
+
+/// Daily auto-check cache: last result + which version already got
+/// a system notification, so auto checks hit GitHub at most once a
+/// day and never re-notify the same version. Plain JSON in the app
+/// data dir (no secrets).
+struct UpdateCheckCache: Codable {
+  var state: UpdateState
+  var notifiedVersion: String?
+}
+
+enum UpdateCheckCacheStore {
+  static func fileUrl(userDataDir: URL) -> URL {
+    userDataDir.appendingPathComponent("update-check-cache.json")
+  }
+  static func load(userDataDir: URL) -> UpdateCheckCache? {
+    guard let data = try? Data(contentsOf: fileUrl(userDataDir: userDataDir))
+    else { return nil }
+    return try? JSONDecoder().decode(UpdateCheckCache.self, from: data)
+  }
+  static func save(_ cache: UpdateCheckCache, userDataDir: URL) {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? enc.encode(cache) else { return }
+    try? FileManager.default.createDirectory(
+      at: userDataDir, withIntermediateDirectories: true)
+    try? data.write(to: fileUrl(userDataDir: userDataDir), options: .atomic)
+  }
+  /// Auto checks are due at most once per 24h.
+  static func isFresh(_ cache: UpdateCheckCache?, nowMs: Int64) -> Bool {
+    guard let checked = cache?.state.checkedAtMs else { return false }
+    return nowMs - checked < 24 * 60 * 60 * 1000
   }
 }
 
@@ -340,7 +414,9 @@ private func isTrustedMacReleaseUrl(_ url: URL) -> Bool {
     || host == "release-assets.githubusercontent.com"
 }
 
-private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String) async throws -> String {
+/// Returns nil when the release ships no .sha256 asset (download
+/// proceeds unverified and says so); throws on other failures.
+private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String) async throws -> String? {
   guard let shaUrl = URL(string: "\(downloadUrl).sha256"), isTrustedMacReleaseUrl(shaUrl) else {
     throw AppError("SHA-256 校验文件地址无效")
   }
@@ -351,211 +427,123 @@ private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String)
   defer { session.finishTasksAndInvalidate() }
   let (data, resp) = try await session.data(for: req)
   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+  if code == 404 { return nil }
   guard code == 200 else {
-    throw AppError("该版本缺少官方 .sha256 校验文件（HTTP \(code)），为保障安全已中止自动更新，请前往 GitHub 手动核对下载")
+    throw AppError("获取 .sha256 校验文件失败（HTTP \(code)），已中止下载，请稍后重试或前往 GitHub 手动下载")
   }
   let text = String(data: data, encoding: .utf8) ?? ""
   let first = text.split(whereSeparator: { $0.isWhitespace }).first.map { String($0).lowercased() } ?? ""
   let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
   guard first.count == 64 && first.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
-    throw AppError("官方 .sha256 校验文件格式无效，已中止自动更新")
+    throw AppError("官方 .sha256 校验文件格式无效，已中止下载")
   }
   return first
 }
 
-func downloadAndPrepareAutoUpdate(
+/// Download the release asset into ~/Downloads and verify SHA-256
+/// when the release provides one (asset digest or .sha256 file).
+/// Deliberately NO self-replacement: the user unzips and replaces
+/// the app manually after confirming. A checksum mismatch deletes
+/// the file and throws; a missing checksum proceeds but is reported
+/// as unverified via `shaVerified == false`.
+func downloadUpdateAsset(
   downloadUrl: String,
+  assetName: String?,
   expectedSize: Int64?,
   expectedSha256 expectedSha256Hint: String? = nil,
   currentVersion: String,
+  destinationDir: URL,
   onProgress: @escaping @Sendable (String, Double, String) -> Void
-) async throws -> (scriptArgs: [String], targetAppPath: String) {
+) async throws -> (fileUrl: URL, shaVerified: Bool, sha256Hex: String) {
   guard let url = URL(string: downloadUrl), isTrustedMacReleaseUrl(url) else {
     throw AppError("更新下载地址非受信任的 GitHub 官方域名，已拦截")
   }
-  guard downloadUrl.lowercased().hasSuffix(".zip") else {
-    throw AppError("当前 Release 仅提供非 ZIP 安装包，请点击「前往 GitHub 下载」手动安装")
+  let rawName = (assetName?.isEmpty == false ? assetName! : url.lastPathComponent)
+  let safeName = rawName.components(separatedBy: CharacterSet(charactersIn: "/\\:"))
+    .joined(separator: "-")
+  guard safeName.lowercased().hasSuffix(".zip") || safeName.lowercased().hasSuffix(".dmg")
+  else {
+    throw AppError("当前 Release 的 Mac 资产不是 zip/dmg，请点击「前往 GitHub」手动下载")
   }
 
-  let expectedSha256: String
-  if let validHint = parseGithubSha256Digest(expectedSha256Hint) {
-    expectedSha256 = validHint
-  } else {
+  var expectedSha256 = parseGithubSha256Digest(expectedSha256Hint)
+  if expectedSha256 == nil {
     onProgress("downloading", 0.03, "正在获取官方 SHA-256 校验指纹…")
-    expectedSha256 = try await fetchExpectedZipSha256(downloadUrl: downloadUrl, currentVersion: currentVersion)
+    expectedSha256 = try await fetchExpectedZipSha256(
+      downloadUrl: downloadUrl, currentVersion: currentVersion)
   }
 
   let workDir = FileManager.default.temporaryDirectory
     .appendingPathComponent("muse-switcher-update-\(UUID().uuidString.prefix(8))", isDirectory: true)
   try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-  let zipFile = workDir.appendingPathComponent("update.zip")
-  let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-  try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: workDir) }
+  let tempFile = workDir.appendingPathComponent(safeName)
 
   onProgress("downloading", 0.05, "正在连接 GitHub 下载更新包…")
-
   var downloadedBytes: Int64 = 0
   var lastDownloadErr: Error?
-
   for attempt in 1...2 {
     do {
       if attempt > 1 {
         onProgress("downloading", 0.08, "网络连接波动，正在第 \(attempt) 次重试下载…")
       }
       let sz = try await downloadViaURLSession(
-        url: url,
-        zipFile: zipFile,
-        expectedSize: expectedSize,
-        currentVersion: currentVersion,
-        onProgress: onProgress
-      )
-      if sz >= 100_000 {
-        downloadedBytes = sz
-        break
-      }
+        url: url, zipFile: tempFile, expectedSize: expectedSize,
+        currentVersion: currentVersion, onProgress: onProgress)
+      if sz >= 100_000 { downloadedBytes = sz; break }
       lastDownloadErr = AppError("下载文件不完整（仅 \(sz) 字节）")
     } catch {
       lastDownloadErr = error
       try? await Task.sleep(nanoseconds: 700_000_000)
     }
   }
-
-  // Fallback to macOS /usr/bin/curl (--http1.1 + auto-retry) when URLSession hits proxy/TLS issues
   if downloadedBytes < 100_000 {
     onProgress("downloading", 0.12, "TLS 直连波动，正在自动切换 HTTP/1.1 兼容通道重试…")
     do {
       let sz = try await downloadViaCurlFallback(
-        downloadUrl: downloadUrl,
-        zipFile: zipFile,
-        expectedSize: expectedSize,
-        currentVersion: currentVersion,
-        onProgress: onProgress
-      )
+        downloadUrl: downloadUrl, zipFile: tempFile, expectedSize: expectedSize,
+        currentVersion: currentVersion, onProgress: onProgress)
       if sz >= 100_000 {
         downloadedBytes = sz
       } else {
         throw AppError("兼容通道下载不完整（仅 \(sz) 字节）")
       }
     } catch {
-      try? FileManager.default.removeItem(at: workDir)
       let firstMsg = lastDownloadErr?.localizedDescription ?? ""
-      let msg = firstMsg.isEmpty ? error.localizedDescription : "\(firstMsg)（兼容通道：\(error.localizedDescription)）"
+      let msg = firstMsg.isEmpty
+        ? error.localizedDescription
+        : "\(firstMsg)（兼容通道：\(error.localizedDescription)）"
       throw AppError(msg)
     }
   }
 
-  onProgress("installing", 0.84, "正在校验安装包 SHA-256 指纹…")
-  let zipData = try Data(contentsOf: zipFile, options: .mappedIfSafe)
-  let actualSha256 = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
-  guard actualSha256 == expectedSha256 else {
-    try? FileManager.default.removeItem(at: workDir)
-    throw AppError("安装包 SHA-256 校验失败（期望 \(expectedSha256.prefix(12))…，实际 \(actualSha256.prefix(12))…），文件可能损坏或被篡改")
-  }
-
-  onProgress("installing", 0.86, "SHA-256 校验通过，正在解压更新包…")
-  let ditto = Process()
-  ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-  ditto.arguments = ["-xk", zipFile.path, extractDir.path]
-  try ditto.run()
-  ditto.waitUntilExit()
-  guard ditto.terminationStatus == 0 else {
-    try? FileManager.default.removeItem(at: workDir)
-    throw AppError("解压更新包失败（退出码 \(ditto.terminationStatus)）")
-  }
-
-  let items = (try? FileManager.default.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil)) ?? []
-  guard let newApp = items.first(where: { $0.pathExtension == "app" }) else {
-    try? FileManager.default.removeItem(at: workDir)
-    throw AppError("更新包内未找到 .app 程序")
-  }
-
-  let binPath = newApp.appendingPathComponent("Contents/MacOS/MuseMux").path
-  guard FileManager.default.isExecutableFile(atPath: binPath) else {
-    try? FileManager.default.removeItem(at: workDir)
-    throw AppError("更新包校验失败：缺少可执行文件")
-  }
-
-  let xattrProc = Process()
-  xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-  xattrProc.arguments = ["-dr", "com.apple.quarantine", newApp.path]
-  try? xattrProc.run()
-  xattrProc.waitUntilExit()
-
-  let currentBundle = Bundle.main.bundleURL
-  let currentPath = currentBundle.path
-  let currentParent = currentBundle.deletingLastPathComponent().path
-  let targetAppPath: String
-  if currentPath.hasSuffix(".app") && !currentPath.hasPrefix("/Volumes/") && FileManager.default.isWritableFile(atPath: currentParent) {
-    targetAppPath = currentPath
-  } else if FileManager.default.isWritableFile(atPath: "/Applications") {
-    targetAppPath = "/Applications/MuseMux.app"
+  onProgress("downloading", 0.9, "正在计算 SHA-256…")
+  let data = try Data(contentsOf: tempFile, options: .mappedIfSafe)
+  let actualSha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  var shaVerified = false
+  if let expectedSha256 {
+    guard actualSha256 == expectedSha256 else {
+      throw AppError(
+        "安装包 SHA-256 校验失败（期望 \(expectedSha256.prefix(12))…，实际 \(actualSha256.prefix(12))…），已删除下载文件并阻止使用，文件可能损坏或被篡改")
+    }
+    shaVerified = true
+    onProgress("downloading", 0.96, "SHA-256 校验通过，正在保存到「下载」文件夹…")
   } else {
-    try? FileManager.default.removeItem(at: workDir)
-    throw AppError("当前目录无写入权限，请点击「前往 GitHub 下载」手动覆盖安装")
+    onProgress("downloading", 0.96, "该版本未提供 SHA-256 校验文件，正在保存到「下载」文件夹（未校验）…")
   }
 
-  onProgress("installing", 0.96, "更新校验完成，即将自动替换并重启…")
-  let pid = "\(ProcessInfo.processInfo.processIdentifier)"
-  return (scriptArgs: [pid, newApp.path, targetAppPath, workDir.path], targetAppPath: targetAppPath)
-}
-
-func spawnSwapAndRelaunchHelper(scriptArgs: [String]) throws {
-  let innerScript = """
-  PID="$1"
-  NEW_APP="$2"
-  TARGET_APP="$3"
-  WORK_DIR="$4"
-  echo "[updater] start pid=$PID target=$TARGET_APP"
-  for _ in $(seq 1 120); do
-    if ! kill -0 "$PID" 2>/dev/null; then break; fi
-    sleep 0.15
-  done
-  sleep 0.25
-  BACKUP="${TARGET_APP}.old.$$"
-  if [ -e "$TARGET_APP" ]; then
-    mv "$TARGET_APP" "$BACKUP" || { echo "[updater] mv target->backup failed"; exit 1; }
-  fi
-  if mv "$NEW_APP" "$TARGET_APP"; then
-    rm -rf "$BACKUP"
-  else
-    echo "[updater] mv new->target failed, restoring"
-    if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET_APP"; fi
-    exit 1
-  fi
-  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-  rm -rf "$WORK_DIR"
-  sleep 0.35
-  /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP"
-  echo "[updater] relaunched $TARGET_APP"
-  rm -f "$0"
-  """
-  let helperScript = URL(fileURLWithPath: NSTemporaryDirectory())
-    .appendingPathComponent("muse-updater-\(UUID().uuidString.prefix(8)).sh")
-  try innerScript.write(to: helperScript, atomically: true, encoding: .utf8)
-  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperScript.path)
-
-  // Write updater log to user-private ~/Library/Logs/MuseSwitcher instead of world-writable /tmp
-  let logDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Logs/MuseSwitcher", isDirectory: true)
-  try? FileManager.default.createDirectory(
-    at: logDir,
-    withIntermediateDirectories: true,
-    attributes: [.posixPermissions: 0o700]
-  )
-  let logFile = logDir.appendingPathComponent("updater.log")
-
-  // Launch truly detached via nohup so parent app termination never interrupts the swap/relaunch
-  let launcher = Process()
-  launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-  launcher.arguments = [
-    "-c",
-    "nohup /bin/sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" </dev/null >>\"$6\" 2>&1 &",
-    "muse-updater-launcher",
-    helperScript.path,
-  ] + scriptArgs + [logFile.path]
-  launcher.standardInput = FileHandle.nullDevice
-  launcher.standardOutput = FileHandle.nullDevice
-  launcher.standardError = FileHandle.nullDevice
-  try launcher.run()
-  launcher.waitUntilExit()
+  try FileManager.default.createDirectory(
+    at: destinationDir, withIntermediateDirectories: true)
+  var dest = destinationDir.appendingPathComponent(safeName)
+  if FileManager.default.fileExists(atPath: dest.path) {
+    let base = (safeName as NSString).deletingPathExtension
+    let ext = (safeName as NSString).pathExtension
+    var n = 1
+    repeat {
+      dest = destinationDir.appendingPathComponent("\(base)-\(n).\(ext)")
+      n += 1
+    } while FileManager.default.fileExists(atPath: dest.path)
+  }
+  try FileManager.default.moveItem(at: tempFile, to: dest)
+  return (fileUrl: dest, shaVerified: shaVerified, sha256Hex: actualSha256)
 }

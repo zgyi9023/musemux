@@ -3,6 +3,10 @@ import Foundation
 /// AppController side of the dispatch API: resolves member/group names,
 /// reuses sendGroupMessage (protocol-first named session, DOM fallback
 /// pre-send, approval cards suspend), and reports reply/file status.
+/// 1.13.0 adds read-only single-chat sessions/messages (see
+/// dispatchReadSessions/dispatchReadMessages in AppController.swift,
+/// reusing the phone relay listThreads/getChat read path; no sending,
+/// no approving, loopback + token only).
 struct DispatchRecord {
   var id: String
   var groupId: String
@@ -39,6 +43,14 @@ extension AppController {
         guard let self else { throw AppError("app unavailable") }
         return try await self.dispatchApiNudge(id, text: text)
       }
+      server.onSessions = { [weak self] query in
+        guard let self else { throw AppError("app unavailable") }
+        return try await self.dispatchReadSessions(query)
+      }
+      server.onMessages = { [weak self] query in
+        guard let self else { throw AppError("app unavailable") }
+        return try await self.dispatchReadMessages(query)
+      }
       dispatchApi = server
     }
     if store.settings.dispatchApiEnabled { dispatchApi?.start() } else { dispatchApi?.stop() }
@@ -54,7 +66,7 @@ extension AppController {
       if let t = acc.quotaText { m["quotaText"] = t }
       return m
     }
-    let groups: [[String: Any]] = store.groupChats.map { g in
+    let groups: [[String: Any]] = store.groupChats.filter(\.syncToOtherDevices).map { g in
       ["name": g.name, "memberCount": g.members.count]
     }
     return ["members": members, "groups": groups]
@@ -70,7 +82,8 @@ extension AppController {
 
   @MainActor
   func dispatchGroupsPayload() -> [String: Any] {
-    ["groups": store.groupChats.map { dispatchGroupPayload($0) }]
+    // Local-only groups are invisible outside this Mac's UI (1.13.8).
+    ["groups": store.groupChats.filter(\.syncToOtherDevices).map { dispatchGroupPayload($0) }]
   }
 
   /// Create a group via API, mirroring the UI createGroupChat path
@@ -113,7 +126,10 @@ extension AppController {
   }
 
   @MainActor
-  func dispatchApiDispatch(_ body: [String: Any]) async throws -> [String: Any] {
+  func dispatchApiDispatch(
+    _ body: [String: Any],
+    resolvedAttachments: [GroupChatAttachment] = []
+  ) async throws -> [String: Any] {
     let text = ((body["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { throw AppError("text required") }
     let memberName = (body["member"] as? String)?.trimmingCharacters(in: .whitespaces)
@@ -131,26 +147,27 @@ extension AppController {
 
     let group: GroupChatRecord
     if let groupName, !groupName.isEmpty {
-      guard let g = store.groupChats.first(where: { $0.name == groupName }) else {
+      guard let g = store.groupChats.first(where: { $0.name == groupName && $0.syncToOtherDevices }) else {
         throw AppError("group not found: \(groupName)")
       }
       group = g
     } else if let target {
-      guard let g = store.groupChats.first(where: { $0.members.contains(target) }) else {
+      guard let g = store.groupChats.first(where: { $0.syncToOtherDevices && $0.members.contains(target) }) else {
         throw AppError("member is not in any group")
       }
       group = g
     } else {
-      guard let g = store.groupChats.first else { throw AppError("no group chats") }
+      guard let g = store.groupChats.first(where: { $0.syncToOtherDevices }) else { throw AppError("no group chats") }
       group = g
     }
     if let target, !group.members.contains(target) {
       throw AppError("member not in group \(group.name)")
     }
 
-    // Optional image attachments by Mac-local path (persona reference etc).
-    var attachments: [GroupChatAttachment] = []
-    if let paths = body["attachments"] as? [String] {
+    // 1.13.9: phone-uploaded attachments arrive pre-resolved (bound
+    // E2E upload); the Mac-local path form below stays loopback-only.
+    var attachments: [GroupChatAttachment] = resolvedAttachments
+    if attachments.isEmpty, let paths = body["attachments"] as? [String] {
       for path in paths.prefix(4) {
         let url = URL(fileURLWithPath: path)
         guard let data = try? Data(contentsOf: url), data.count <= 8 * 1024 * 1024 else {
@@ -165,6 +182,35 @@ extension AppController {
           dataUrl: "data:\(mime);base64,\(data.base64EncodedString())",
           sizeBytes: data.count))
       }
+    }
+
+    // Remote self-test: dispatching to the seeded demo group must
+    // never reach real members — append the user message (with
+    // attachment metadata) plus a canned reply locally instead.
+    if remoteSelfTestAutoConfirm, group.id == "selftest-ui-group" {
+      let t = nowMs()
+      if let idx = store.groupChats.firstIndex(where: { $0.id == group.id }) {
+        store.groupChats[idx].messages.append(GroupChatMessage(
+          id: UUID().uuidString.lowercased(), role: "user", sender: nil,
+          senderName: "我", content: text, createdAtMs: t, status: "done",
+          targets: target.map { [$0] } ?? group.members, error: nil,
+          attachments: attachments.isEmpty ? nil : attachments))
+        store.groupChats[idx].messages.append(GroupChatMessage(
+          id: UUID().uuidString.lowercased(), role: "assistant",
+          sender: target ?? group.members.first,
+          senderName: targetName ?? "成员甲（自测）",
+          content: "（自测回复）已收到派活\(attachments.isEmpty ? "" : "与 \(attachments.count) 个附件")，这是模拟器验收的演示回复，未发送给真实成员。",
+          createdAtMs: t + 1, status: "done", targets: [], error: nil))
+        _ = persistAndEmit()
+      }
+      let id = UUID().uuidString.lowercased()
+      dispatchRecords[id] = DispatchRecord(
+        id: id, groupId: group.id, groupName: group.name,
+        targets: target.map { [$0] } ?? group.members,
+        targetNames: targetName.map { [$0] } ?? [],
+        userMessageId: nil, createdAtMs: t)
+      return ["dispatchId": id, "group": group.name,
+              "member": targetName ?? NSNull(), "status": "running"]
     }
 
     let beforeIds = Set(group.messages.map(\.id))

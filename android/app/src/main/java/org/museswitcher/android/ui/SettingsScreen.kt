@@ -49,6 +49,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,11 +60,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import org.museswitcher.android.BuildConfig
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.museswitcher.android.data.AppSettings
+import org.museswitcher.android.data.LoginSyncAuditRecord
+import org.museswitcher.android.data.SyncedLoginRecord
+import org.museswitcher.android.data.MuseNotificationHelper
 import org.museswitcher.android.data.ReleaseUpdateInfo
 import org.museswitcher.android.data.SyncEngine
 import org.museswitcher.android.data.SyncState
@@ -98,12 +106,37 @@ fun SettingsScreen(
     onInstallUpdate: (ReleaseUpdateInfo) -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenKeepAliveGuide: () -> Unit = {},
+    onToggleApprovalNotifications: (Boolean) -> Unit = {},
+    syncedLogins: List<SyncedLoginRecord> = emptyList(),
+    loginSyncAudit: List<LoginSyncAuditRecord> = emptyList(),
+    onReceiveLoginSync: () -> Unit = {},
+    onClearSyncedLogin: (String) -> Unit = {},
 ) {
     var davUrl by remember(settings.webDav.url) { mutableStateOf(settings.webDav.url) }
     var davUser by remember(settings.webDav.username) { mutableStateOf(settings.webDav.username) }
     var davPass by remember(settings.webDav.password) { mutableStateOf(settings.webDav.password) }
     var davFile by remember(settings.webDav.filename) { mutableStateOf(settings.webDav.filename) }
     var syncPassphrase by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var approvalPermGranted by remember {
+        mutableStateOf(MuseNotificationHelper.hasNotificationPermission(context))
+    }
+    var approvalChannelImportance by remember {
+        mutableStateOf(MuseNotificationHelper.approvalChannelImportance(context))
+    }
+    // Returning from system channel settings recomposes; poll so the
+    // status line reflects changes without leaving the page.
+    LaunchedEffect(Unit) {
+        MuseNotificationHelper.ensureApprovalChannel(context, isEn)
+        while (true) {
+            approvalPermGranted =
+                MuseNotificationHelper.hasNotificationPermission(context)
+            approvalChannelImportance =
+                MuseNotificationHelper.approvalChannelImportance(context)
+            delay(2_000L)
+        }
+    }
 
     fun currentDav() = WebDavConfig(
         url = davUrl.trim(),
@@ -185,6 +218,97 @@ fun SettingsScreen(
                 }
             }
 
+            // 1.13.7 login-state sync from Mac (manual, LAN only)
+            SettingsSectionCard(
+                icon = Icons.Default.Sync,
+                title = AppLang.bi(isEn, "同步登录态（来自 Mac）", "Synced Login (from Mac)"),
+                subtitle = AppLang.bi(
+                    isEn,
+                    "默认关闭、不会自动同步：先在 Mac「手机互联 → 同步登录态到手机」逐个勾选账号并确认，手机与 Mac 同一局域网时点下方接收，经端到端加密通道一次性交付，本机模式免重登。公网中继禁止传输 Cookie。同步后手机持有登录钥匙，双设备在线可能触发风控，手机丢失有被进入账号的风险；Mac 可随时让手机登出。",
+                    "Off by default, never automatic: tick accounts + confirm on the Mac first, then receive here on the same LAN over the E2E channel. The public relay never carries cookies. The phone then holds login keys — dual-device use may trigger risk checks and a lost phone could expose accounts; the Mac can sign the phone out anytime.",
+                ),
+            ) {
+                Button(
+                    onClick = onReceiveLoginSync,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        AppLang.bi(
+                            isEn,
+                            "接收同步登录态（需 Mac 已勾选确认 · 同一局域网）",
+                            "Receive synced login (Mac offer + same LAN required)",
+                        ),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                if (syncedLogins.isEmpty()) {
+                    Text(
+                        AppLang.bi(
+                            isEn,
+                            "还没有同步登录的账号。接收失败/过期时请在本机手动登录。",
+                            "No synced-login accounts yet. Sign in manually if receive fails or expires.",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    syncedLogins.forEach { rec ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = rec.alias + AppLang.bi(
+                                        isEn, " · 同步登录", " · synced login",
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = AppLang.bi(
+                                        isEn,
+                                        "同步于 ${java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date(rec.syncedAtMs))}" +
+                                            if (rec.hostName.isNotBlank()) " · ${rec.hostName}" else "",
+                                        "Synced ${java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date(rec.syncedAtMs))}",
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onClearSyncedLogin(rec.accountId) },
+                            ) {
+                                Text(
+                                    AppLang.bi(
+                                        isEn,
+                                        "清除已同步登录态",
+                                        "Clear synced login",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (loginSyncAudit.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    loginSyncAudit.takeLast(5).reversed().forEach { a ->
+                        Text(
+                            text = "${java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date(a.atMs))} · " +
+                                when (a.action) {
+                                    "received" -> AppLang.bi(isEn, "已接收", "received")
+                                    "cleared_local" -> AppLang.bi(isEn, "本机清除", "cleared locally")
+                                    "logout_by_mac" -> AppLang.bi(isEn, "已被 Mac 登出", "signed out by Mac")
+                                    else -> a.action
+                                } + " · ${a.alias}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             // 1. Auto-approve Card
             SettingsSectionCard(
                 icon = Icons.Default.Shield,
@@ -252,15 +376,99 @@ fun SettingsScreen(
                 ),
             ) {
                 SettingsToggleRow(
-                    title = AppLang.bi(isEn, "后台回复完成与权限提醒", "Background reply & approval alerts"),
+                    title = AppLang.bi(isEn, "任务完成提醒", "Task-completion alerts"),
                     subtitle = AppLang.bi(
                         isEn,
-                        "切去其他应用时，Muse 回答完或待审批发送系统通知",
-                        "Notify when a background account finishes replying or needs approval",
+                        "切去其他应用时，Muse 回答完发送系统通知（「任务完成提醒」渠道）",
+                        "Notify when a background account finishes replying (task channel)",
                     ),
                     checked = notificationsActive,
                     onCheckedChange = onToggleNotifications,
                 )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
+                SettingsToggleRow(
+                    title = AppLang.bi(isEn, "审批通知（独立渠道）", "Approval notifications (own channel)"),
+                    subtitle = AppLang.bi(
+                        isEn,
+                        "确认卡待审批时走独立「审批通知」渠道：高重要性、悬浮+锁屏可见、" +
+                            "声音振动单独可调，与任务完成、保活常驻通知互不影响",
+                        "Confirmation cards alert on their own high-importance channel " +
+                            "(heads-up + lock screen), tunable apart from other notices",
+                    ),
+                    checked = settings.approvalNotificationsEnabled &&
+                        approvalPermGranted,
+                    onCheckedChange = onToggleApprovalNotifications,
+                )
+                Text(
+                    text = when {
+                        !approvalPermGranted -> AppLang.bi(
+                            isEn,
+                            "状态：通知权限未授予，审批提醒发不出来——打开上方开关授权，或去系统设置开启",
+                            "Status: notification permission not granted",
+                        )
+                        approvalChannelImportance == 0 -> AppLang.bi(
+                            isEn,
+                            "状态：系统已静音「审批通知」渠道（重要性：无），点「渠道设置」恢复",
+                            "Status: approval channel muted in system settings",
+                        )
+                        (approvalChannelImportance ?: 0) >= 4 -> AppLang.bi(
+                            isEn,
+                            "状态：权限已授予 · 渠道高重要性（悬浮提醒）",
+                            "Status: granted · high-importance channel (heads-up)",
+                        )
+                        else -> AppLang.bi(
+                            isEn,
+                            "状态：权限已授予 · 渠道重要性 ${approvalChannelImportance ?: "未创建"}，可能不悬浮，可在渠道设置调高",
+                            "Status: granted · channel importance ${approvalChannelImportance ?: "n/a"}",
+                        )
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (approvalPermGranted &&
+                        (approvalChannelImportance ?: 0) >= 4
+                    ) {
+                        AtelierOnline
+                    } else {
+                        AtelierWarn
+                    },
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            KeepAliveGuide.openApprovalChannelSettings(context, isEn)
+                        },
+                    ) {
+                        Text(AppLang.bi(isEn, "审批渠道设置", "Approval channel"))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val sent = MuseNotificationHelper
+                                .notifyTestApproval(context, isEn)
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (sent) {
+                                        AppLang.bi(
+                                            isEn,
+                                            "已发送测试审批通知，看通知栏/悬浮效果",
+                                            "Test approval notification sent",
+                                        )
+                                    } else {
+                                        AppLang.bi(
+                                            isEn,
+                                            "发不出：通知权限未授予，先打开审批通知开关授权",
+                                            "Cannot send: notification permission missing",
+                                        )
+                                    },
+                                )
+                            }
+                        },
+                    ) {
+                        Text(AppLang.bi(isEn, "发测试审批通知", "Send test alert"))
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -288,11 +496,11 @@ fun SettingsScreen(
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
                 SettingsToggleRow(
-                    title = AppLang.bi(isEn, "启动时自动检查更新", "Check for updates on launch"),
+                    title = AppLang.bi(isEn, "自动检查更新", "Automatic update checks"),
                     subtitle = AppLang.bi(
                         isEn,
-                        "发现新版后弹窗提示，支持应用内校验并覆盖安装",
-                        "Prompt when a new GitHub Release is available for in-app install",
+                        "每天至多查一次 GitHub Releases（结果缓存）；发现新版推一条低打扰「版本更新」通知并在下方提示，下载校验 SHA-256 后走系统安装确认，不静默安装",
+                        "Checks GitHub Releases at most once a day (cached); a new version posts one low-key notification, downloads are SHA-256 verified and installed only via system confirmation",
                     ),
                     checked = settings.autoCheckUpdates,
                     onCheckedChange = { onUpdateSettings(settings.copy(autoCheckUpdates = it)) },
@@ -787,18 +995,29 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = if (updateInfo.hasUpdate) {
-                                    AppLang.bi(isEn, "发现新版本 ${updateInfo.tagName}", "New version ${updateInfo.tagName} available")
-                                } else {
-                                    AppLang.bi(isEn, "当前已是最新版本（${updateInfo.tagName}）", "Up to date (${updateInfo.tagName})")
-                                },
+                                text = updateInfo.statusMessage(BuildConfig.VERSION_NAME, isEn),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             val notes = updateInfo.notesFor(isEn)
-                            if (notes.isNotBlank()) {
+                            if (updateInfo.hasUpdate && notes.isNotBlank()) {
                                 Spacer(Modifier.height(4.dp))
-                                Text(notes, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    notes.take(600),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (updateInfo.checkedAtMs > 0L) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = AppLang.bi(
+                                        isEn,
+                                        "上次检查：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))}（自动检查每天至多一次）",
+                                        "Last checked: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))} (auto-check at most daily)",
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             if (updateDownloadProgress != null) {
                                 Spacer(Modifier.height(8.dp))
@@ -828,7 +1047,7 @@ fun SettingsScreen(
                                 ) {
                                     Text(
                                         if (updateInfo.apkDownloadUrl != null) {
-                                            AppLang.bi(isEn, "立即更新（应用内校验安装）", "Update Now (In-App Install)")
+                                            AppLang.bi(isEn, "下载并校验 SHA-256 后安装（系统确认）", "Download, verify SHA-256, install (system confirm)")
                                         } else {
                                             AppLang.bi(isEn, "前往 Release 页面", "Open Release Page")
                                         }

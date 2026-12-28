@@ -358,6 +358,12 @@ struct GroupApprovalOption: Codable, Equatable {
 /// resumed turn finishes (accepted -> resumed | waiting_again | error).
 struct ApprovalAuditRecord: Codable, Equatable {
   var id: String
+  // 1.13.5: card identity + where the decision was made, so the phone
+  // approval history can reconcile by cardId and label the source
+  // (mac | phone-relay | phone-lan). Optional so pre-1.13.5 stores
+  // decode unchanged.
+  var cardId: String?
+  var source: String?
   var atMs: Int64
   var deviceId: String
   var deviceName: String
@@ -370,6 +376,46 @@ struct ApprovalAuditRecord: Codable, Equatable {
   var clientRequestId: String
   var result: String
   var resultAtMs: Int64?
+}
+
+/// 1.13.7 login-state sync to a bound phone (manual, LAN-E2E only).
+/// Audit + per-device synced-account registry. NEVER contains cookie
+/// names or values — counts, aliases, device and times only.
+struct LoginSyncAuditRecord: Codable, Equatable {
+  var id: String
+  var atMs: Int64
+  /// offer_created | delivered | rejected | logout_requested | logout_acked
+  var action: String
+  var deviceId: String
+  var deviceName: String
+  var accountAliases: [String]
+  var cookieCount: Int
+  var detail: String
+}
+
+/// One account whose login state was synced to one bound device.
+/// Drives Mac「手机登录态管理」: only records listed here can be
+/// logged out remotely, so a never-synced account cannot be hit.
+struct SyncedLoginRecord: Codable, Equatable {
+  var deviceId: String
+  var deviceName: String
+  var accountId: String
+  var accountAlias: String
+  var syncedAtMs: Int64
+  var cookieCount: Int
+  /// active | logout_pending | logged_out
+  var status: String
+  var logoutCommandId: String?
+  var logoutRequestedAtMs: Int64?
+  var loggedOutAtMs: Int64?
+}
+
+/// Snapshot view of a pending login-sync offer (no cookie data).
+struct LoginSyncOfferInfo: Codable, Equatable {
+  var deviceId: String
+  var deviceName: String
+  var accountAliases: [String]
+  var expiresAtMs: Int64
 }
 
 struct GroupApprovalRecord: Codable, Equatable {
@@ -482,6 +528,133 @@ struct GroupChatAttachment: Codable, Equatable {
   }
 }
 
+/// 1.13.9 remote (phone -> Mac) attachment limits. Deliberately much
+/// smaller than the Mac-local P1 limits (200MB): every chunk rides an
+/// E2E relay/LAN frame capped at 512KiB, so 192KiB raw chunks keep the
+/// base64 + encryption overhead comfortably inside one frame.
+enum RemoteAttachmentCore {
+  static let maxCount = 4
+  static let maxSingleBytes = 10 * 1024 * 1024
+  static let maxTotalBytes = 16 * 1024 * 1024
+  static let chunkBytes = 192 * 1024
+  static let sessionTtlMs: Int64 = 30 * 60 * 1000
+
+  /// Extension -> canonical MIME allowlist. Executables, scripts,
+  /// installers and archives-with-code are refused outright; the Mac
+  /// re-derives MIME from the extension and sniff-checks known magic
+  /// bytes, so a lying client MIME cannot smuggle another type in.
+  static let allowedTypes: [String: String] = [
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "webp": "image/webp", "gif": "image/gif",
+    "pdf": "application/pdf", "txt": "text/plain",
+    "md": "text/markdown", "json": "application/json",
+    "csv": "text/csv", "zip": "application/zip",
+    "mp4": "video/mp4", "mov": "video/quicktime",
+    "webm": "video/webm", "m4v": "video/x-m4v",
+    "mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt": "application/vnd.ms-powerpoint",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ]
+
+  static func fileExtension(_ name: String) -> String {
+    (name as NSString).pathExtension.lowercased()
+  }
+
+  /// Canonical MIME for an allowed file name, nil when refused.
+  static func canonicalMime(name: String) -> String? {
+    allowedTypes[fileExtension(name)]
+  }
+
+  static func kind(mimeType: String) -> String {
+    if mimeType.hasPrefix("image/") { return "image" }
+    if mimeType.hasPrefix("video/") { return "video" }
+    return "file"
+  }
+
+  static func chunkCount(sizeBytes: Int) -> Int {
+    guard sizeBytes > 0 else { return 0 }
+    return (sizeBytes + chunkBytes - 1) / chunkBytes
+  }
+
+  /// Expected raw byte count of chunk `index` for a file of `sizeBytes`.
+  static func expectedChunkBytes(sizeBytes: Int, index: Int) -> Int? {
+    let count = chunkCount(sizeBytes: sizeBytes)
+    guard index >= 0, index < count else { return nil }
+    if index == count - 1 { return sizeBytes - index * chunkBytes }
+    return chunkBytes
+  }
+
+  /// Validate a declared upload (name/size/count context). Returns a
+  /// user-facing error string, or nil when acceptable.
+  static func validateDeclaration(
+    name: String, sizeBytes: Int, existingTotalBytes: Int = 0
+  ) -> String? {
+    let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty, clean.count <= 120,
+          !clean.contains("/"), !clean.contains("\\"),
+          !clean.contains("\0") else {
+      return "附件文件名无效"
+    }
+    guard canonicalMime(name: clean) != nil else {
+      return "不支持的附件类型（.\(fileExtension(clean))）：仅支持图片、PDF、文本、Office 文档、zip、常见音视频；可执行文件/脚本/安装包一律拒绝"
+    }
+    guard sizeBytes > 0 else { return "附件文件为空：\(clean)" }
+    guard sizeBytes <= maxSingleBytes else {
+      return "附件超过单文件 10MB 上限：\(clean)（大图可开启压缩后重试）"
+    }
+    guard existingTotalBytes + sizeBytes <= maxTotalBytes else {
+      return "附件总大小超过 16MB 上限，请减少数量或压缩大图"
+    }
+    return nil
+  }
+
+  /// Magic-byte sniff for formats with a stable signature. Returns
+  /// false only on a definite mismatch; text formats check for NUL
+  /// bytes in the head (binary masquerading as text).
+  static func sniffMatches(name: String, head: Data) -> Bool {
+    let ext = fileExtension(name)
+    let b = [UInt8](head.prefix(16))
+    func hasPrefix(_ sig: [UInt8]) -> Bool {
+      b.count >= sig.count && Array(b.prefix(sig.count)) == sig
+    }
+    switch ext {
+    case "png":
+      return hasPrefix([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    case "jpg", "jpeg":
+      return hasPrefix([0xFF, 0xD8, 0xFF])
+    case "gif":
+      return hasPrefix([0x47, 0x49, 0x46, 0x38]) // GIF8
+    case "webp":
+      return b.count >= 12 && Array(b[0..<4]) == [0x52, 0x49, 0x46, 0x46]
+        && Array(b[8..<12]) == [0x57, 0x45, 0x42, 0x50] // RIFF....WEBP
+    case "pdf":
+      return hasPrefix([0x25, 0x50, 0x44, 0x46]) // %PDF
+    case "zip", "docx", "xlsx", "pptx":
+      return hasPrefix([0x50, 0x4B, 0x03, 0x04]) // PK..
+        || hasPrefix([0x50, 0x4B, 0x05, 0x06])
+        || hasPrefix([0x50, 0x4B, 0x07, 0x08])
+    case "mp4", "mov", "m4v", "m4a":
+      return b.count >= 8 && Array(b[4..<8]) == [0x66, 0x74, 0x79, 0x70] // ftyp
+    case "webm":
+      return hasPrefix([0x1A, 0x45, 0xDF, 0xA3])
+    case "mp3":
+      return hasPrefix([0x49, 0x44, 0x33]) // ID3
+        || (b.count >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0)
+    case "wav":
+      return b.count >= 12 && Array(b[0..<4]) == [0x52, 0x49, 0x46, 0x46]
+        && Array(b[8..<12]) == [0x57, 0x41, 0x56, 0x45] // RIFF....WAVE
+    case "txt", "md", "csv", "json":
+      return !head.prefix(8192).contains(0)
+    default:
+      return true // doc/xls/ppt OLE containers: extension gate only
+    }
+  }
+}
+
 struct GroupQuoteRef: Codable, Equatable {
   var messageId: String
   var senderName: String
@@ -573,11 +746,19 @@ struct GroupChatRecord: Codable, Equatable {
   var brief: GroupBrief? = nil
   var briefAcks: [GroupBriefAck] = []
   var memberModels: [GroupMemberModel] = []
+  // 1.13.8 per-chat isolation: sync to other devices (default on) +
+  // memory isolation (default off; auto-on when sync is turned off,
+  // user may turn it back off). remoteCopyDeletePending is device-
+  // local bookkeeping for "delete the other device's copy".
+  var syncToOtherDevices: Bool = true
+  var memoryIsolated: Bool = false
+  var remoteCopyDeletePending: Bool = false
 
   enum CodingKeys: String, CodingKey {
     case id, name, members, createdAtMs, messages, sharedContext
     case sharedSkills, memberRoles, workflowMode, maxRelayHops, threadBindings, contextDelivery, protocolSessions, protocolTopicEpoch
     case brief, briefAcks, memberModels
+    case syncToOtherDevices, memoryIsolated, remoteCopyDeletePending
   }
 
   init(
@@ -627,6 +808,9 @@ struct GroupChatRecord: Codable, Equatable {
     brief = try? c.decodeIfPresent(GroupBrief.self, forKey: .brief)
     briefAcks = (try? c.decodeIfPresent([GroupBriefAck].self, forKey: .briefAcks)) ?? []
     memberModels = (try? c.decodeIfPresent([GroupMemberModel].self, forKey: .memberModels)) ?? []
+    syncToOtherDevices = (try? c.decodeIfPresent(Bool.self, forKey: .syncToOtherDevices)) ?? true
+    memoryIsolated = (try? c.decodeIfPresent(Bool.self, forKey: .memoryIsolated)) ?? false
+    remoteCopyDeletePending = (try? c.decodeIfPresent(Bool.self, forKey: .remoteCopyDeletePending)) ?? false
   }
 }
 
@@ -768,6 +952,38 @@ struct RelayDispatchDedupeRecord: Codable, Equatable {
   }
 }
 
+/// 1.13.9: idempotency record for bound-device sendChat/sendGroup
+/// (dispatch already had dispatchDedupe). A phone retrying after a
+/// dropped connection reuses its clientRequestId; the Mac returns the
+/// cached result instead of sending the message (and its attachments)
+/// twice. resultJson is the small RPC result object — never message
+/// or attachment content.
+struct RelaySendDedupeRecord: Codable, Equatable {
+  var key: String
+  var method: String
+  var resultJson: String
+  var createdAtMs: Int64
+
+  enum CodingKeys: String, CodingKey {
+    case key, method, resultJson, createdAtMs
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    key = try c.decodeIfPresent(String.self, forKey: .key) ?? ""
+    method = try c.decodeIfPresent(String.self, forKey: .method) ?? ""
+    resultJson = try c.decodeIfPresent(String.self, forKey: .resultJson) ?? "{}"
+    createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+  }
+
+  init(key: String, method: String, resultJson: String, createdAtMs: Int64) {
+    self.key = key
+    self.method = method
+    self.resultJson = resultJson
+    self.createdAtMs = createdAtMs
+  }
+}
+
 struct RelayConfig: Codable, Equatable {
   var enabled: Bool
   var port: Int
@@ -786,10 +1002,12 @@ struct RelayConfig: Codable, Equatable {
   var pendingRelayRevokes: [String] = []
   var pairFailedAttempts: Int = 0
   var dispatchDedupe: [RelayDispatchDedupeRecord] = []
+  var sendDedupe: [RelaySendDedupeRecord] = []
 
   enum CodingKeys: String, CodingKey {
     case enabled, port, token, relayUrl, roomId, e2eeKey, mobileBaseUrl
     case devices, allowRemoteApproval, pendingRelayRevokes, pairFailedAttempts, dispatchDedupe
+    case sendDedupe
   }
 
   init(
@@ -829,6 +1047,7 @@ struct RelayConfig: Codable, Equatable {
     pendingRelayRevokes = ((try? c.decodeIfPresent([String].self, forKey: .pendingRelayRevokes)) ?? nil) ?? []
     pairFailedAttempts = (try c.decodeIfPresent(Int.self, forKey: .pairFailedAttempts)) ?? 0
     dispatchDedupe = ((try? c.decodeIfPresent([RelayDispatchDedupeRecord].self, forKey: .dispatchDedupe)) ?? nil) ?? []
+    sendDedupe = ((try? c.decodeIfPresent([RelaySendDedupeRecord].self, forKey: .sendDedupe)) ?? nil) ?? []
   }
 }
 
@@ -1057,7 +1276,9 @@ struct AppSettings: Codable, Equatable {
   var silentSyncIntervalMins: Int
   var skillsWatchDir: String
   var webdav: WebDavConfig
-  var autoCheckUpdates: Bool = false
+  /// Auto update check (daily at most, cached). Default ON for
+  /// new installs; an existing stored choice is never overridden.
+  var autoCheckUpdates: Bool = true
   // Phase-5: group dispatch prefers protocol sidecar, DOM as fallback.
   var protocolGroupEnabled: Bool = true
   // v1.9.9: loopback dispatch API for main Muse (default OFF).
@@ -1102,7 +1323,7 @@ struct AppSettings: Codable, Equatable {
     silentSyncIntervalMins: Int,
     skillsWatchDir: String,
     webdav: WebDavConfig,
-    autoCheckUpdates: Bool = false,
+    autoCheckUpdates: Bool = true,
     protocolGroupEnabled: Bool = true,
     dispatchApiEnabled: Bool = false,
     artifactSyncEnabled: Bool = false,
@@ -1158,7 +1379,7 @@ struct AppSettings: Codable, Equatable {
     silentSyncIntervalMins = try c.decodeIfPresent(Int.self, forKey: .silentSyncIntervalMins) ?? 0
     skillsWatchDir = try c.decodeIfPresent(String.self, forKey: .skillsWatchDir) ?? ""
     webdav = try c.decodeIfPresent(WebDavConfig.self, forKey: .webdav) ?? WebDavConfig(url: "", username: "", password: "", filename: "muse-switcher-sync.musebackup")
-    autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? false
+    autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
     protocolGroupEnabled = try c.decodeIfPresent(Bool.self, forKey: .protocolGroupEnabled) ?? true
     dispatchApiEnabled = try c.decodeIfPresent(Bool.self, forKey: .dispatchApiEnabled) ?? false
     artifactSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .artifactSyncEnabled) ?? false
@@ -1177,7 +1398,7 @@ struct AppSettings: Codable, Equatable {
 }
 
 struct UpdateState: Codable, Equatable {
-  var status: String // "idle" | "checking" | "available" | "up_to_date" | "downloading" | "installing" | "error"
+  var status: String // "idle" | "checking" | "available" | "up_to_date" | "downloading" | "downloaded" | "error"
   var currentVersion: String
   var latestVersion: String?
   var hasUpdate: Bool
@@ -1405,9 +1626,15 @@ struct DirectChatRecord: Codable, Equatable {
   var updatedAtMs: Int64
   var model: String?
   var messages: [GroupChatMessage]
+  // 1.13.8 per-chat isolation (see GroupChatRecord).
+  var syncToOtherDevices: Bool = true
+  var memoryIsolated: Bool = false
+  var remoteCopyDeletePending: Bool = false
+  var isolationEpoch: Int = 0
 
   enum CodingKeys: String, CodingKey {
     case id, member, title, createdAtMs, updatedAtMs, model, messages
+    case syncToOtherDevices, memoryIsolated, remoteCopyDeletePending, isolationEpoch
   }
 
   init(id: String, member: MemberKey, title: String, createdAtMs: Int64,
@@ -1426,6 +1653,10 @@ struct DirectChatRecord: Codable, Equatable {
     updatedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)) ?? createdAtMs
     model = try? c.decodeIfPresent(String.self, forKey: .model)
     messages = (try? c.decodeIfPresent([GroupChatMessage].self, forKey: .messages)) ?? []
+    syncToOtherDevices = (try? c.decodeIfPresent(Bool.self, forKey: .syncToOtherDevices)) ?? true
+    memoryIsolated = (try? c.decodeIfPresent(Bool.self, forKey: .memoryIsolated)) ?? false
+    remoteCopyDeletePending = (try? c.decodeIfPresent(Bool.self, forKey: .remoteCopyDeletePending)) ?? false
+    isolationEpoch = (try? c.decodeIfPresent(Int.self, forKey: .isolationEpoch)) ?? 0
   }
 }
 
@@ -1453,12 +1684,15 @@ struct MuseStoreFile: Codable {
   var activeDirectChatId: String?
   // Remote-approval audit trail (device-local, capped; old stores empty).
   var approvalAudit: [ApprovalAuditRecord] = []
+  // 1.13.7 login-sync audit + synced-to-phone registry (no cookie data).
+  var loginSyncAudit: [LoginSyncAuditRecord] = []
+  var syncedLogins: [SyncedLoginRecord] = []
 
   enum CodingKeys: String, CodingKey {
     case version, accounts, lastActiveAccountId, groupChats, externalAgents
     case museCodeProviders, activeMuseCodeProviderId, museCodeProxyEnabled, museCodeProxyPort
     case skills, plugins, quickPrompts, siteAdapterOverrides, settings, syncState, memoryBackups
-    case directChats, activeDirectChatId, approvalAudit
+    case directChats, activeDirectChatId, approvalAudit, loginSyncAudit, syncedLogins
   }
 
   init(
@@ -1498,6 +1732,8 @@ struct MuseStoreFile: Codable {
     directChats = try c.decodeIfPresent([DirectChatRecord].self, forKey: .directChats) ?? []
     activeDirectChatId = try c.decodeIfPresent(String.self, forKey: .activeDirectChatId)
     approvalAudit = try c.decodeIfPresent([ApprovalAuditRecord].self, forKey: .approvalAudit) ?? []
+    loginSyncAudit = try c.decodeIfPresent([LoginSyncAuditRecord].self, forKey: .loginSyncAudit) ?? []
+    syncedLogins = try c.decodeIfPresent([SyncedLoginRecord].self, forKey: .syncedLogins) ?? []
   }
 }
 
@@ -1540,6 +1776,14 @@ struct ManagerSnapshot: Codable {
   var activeDirectChatId: String?
   // Remote-approval audit trail (newest last, capped in store).
   var approvalAudit: [ApprovalAuditRecord] = []
+  // 1.13.7 login-sync audit + synced registry (no cookie names/values).
+  var loginSyncAudit: [LoginSyncAuditRecord] = []
+  var syncedLogins: [SyncedLoginRecord] = []
+  /// Pending one-time login-sync offer (memory-only on Mac), if any.
+  var loginSyncOffer: LoginSyncOfferInfo? = nil
+  // 1.13.0 approval webhook config, masked (configured-or-not only;
+  // URLs/secret stay in the 0600 local file, never in snapshots).
+  var approvalNotify: ApprovalNotifyPublicState = .empty()
 }
 
 func defaultQuickPrompts() -> [QuickPromptRecord] {

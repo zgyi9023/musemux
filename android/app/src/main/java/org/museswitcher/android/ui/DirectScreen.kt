@@ -68,6 +68,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import org.museswitcher.android.data.appendVoiceText
+import org.museswitcher.android.data.applyDirectIsolation
 import org.museswitcher.android.data.AccountRecord
 import org.museswitcher.android.data.DirectChatRecord
 import org.museswitcher.android.data.ExternalAgentRecord
@@ -86,6 +88,7 @@ import java.util.UUID
  */
 @Composable
 fun DirectScreen(
+    imeVisible: Boolean = false,
     snackbarHostState: SnackbarHostState,
     accounts: List<AccountRecord>,
     externalAgents: List<ExternalAgentRecord>,
@@ -103,6 +106,7 @@ fun DirectScreen(
     onDecideApproval: (chatId: String, msgId: String, decision: String) -> Unit,
     onRetry: (chatId: String, msgId: String) -> Unit,
     onSetModel: (chatId: String, model: String?) -> Unit,
+    onUpdateChat: (DirectChatRecord) -> Unit = {},
     onShowMessage: (String) -> Unit,
 ) {
     val activeChat = directChats.firstOrNull { it.id == activeDirectChatId }
@@ -313,6 +317,7 @@ fun DirectScreen(
         }
     } else {
         DirectChatPane(
+            imeVisible = imeVisible,
             snackbarHostState = snackbarHostState,
             chat = activeChat,
             accounts = accounts,
@@ -327,6 +332,7 @@ fun DirectScreen(
             },
             onRetry = { msgId -> onRetry(activeChat.id, msgId) },
             onSetModel = { model -> onSetModel(activeChat.id, model) },
+            onUpdateChat = onUpdateChat,
             onShowMessage = onShowMessage,
         )
     }
@@ -682,6 +688,7 @@ private fun ExternalAgentEditorDialog(
 
 @Composable
 private fun DirectChatPane(
+    imeVisible: Boolean = false,
     snackbarHostState: SnackbarHostState,
     chat: DirectChatRecord,
     accounts: List<AccountRecord>,
@@ -694,6 +701,7 @@ private fun DirectChatPane(
     onDecideApproval: (String, String) -> Unit,
     onRetry: (String) -> Unit,
     onSetModel: (String?) -> Unit,
+    onUpdateChat: (DirectChatRecord) -> Unit = {},
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -703,6 +711,7 @@ private fun DirectChatPane(
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
+    var showIsolation by remember { mutableStateOf(false) }
 
     val agent = externalAgents.firstOrNull { it.id == chat.member.id }
     val account = accounts.firstOrNull { it.id == chat.member.id }
@@ -750,6 +759,7 @@ private fun DirectChatPane(
             listState.animateScrollToItem(chat.messages.size - 1)
         }
     }
+    ScrollToLatestOnIme(listState, chat.messages.size, imeVisible)
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -788,7 +798,10 @@ private fun DirectChatPane(
                                         "CLI · Android 不可执行",
                                         "CLI · unavailable on Android",
                                     )
-                                    else -> "${chat.member.kind.uppercase()} · ${effective.model}"
+                                    else -> "${chat.member.kind.uppercase()} · ${effective.model}" +
+                                        (isolationLabel(
+                                            isEn, chat.syncToOtherDevices, chat.memoryIsolated,
+                                        )?.let { " · $it" } ?: "")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (configured) {
@@ -830,6 +843,21 @@ private fun DirectChatPane(
                                     onClick = {
                                         menuExpanded = false
                                         showModelPicker = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            AppLang.bi(isEn, "对话隔离设置", "Chat isolation") +
+                                                (isolationLabel(
+                                                    isEn, chat.syncToOtherDevices,
+                                                    chat.memoryIsolated,
+                                                )?.let { " · $it" } ?: ""),
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showIsolation = true
                                     },
                                 )
                                 DropdownMenuItem(
@@ -973,6 +1001,10 @@ private fun DirectChatPane(
                                 ),
                             )
                         }
+                        VoiceInputButton(
+                            isEn = isEn,
+                            onText = { spoken -> composer = appendVoiceText(composer, spoken) },
+                        )
                         OutlinedTextField(
                             value = composer,
                             onValueChange = { composer = it },
@@ -1065,6 +1097,29 @@ private fun DirectChatPane(
             onPick = { model ->
                 showModelPicker = false
                 onSetModel(model)
+            },
+        )
+    }
+    if (showIsolation) {
+        AlertDialog(
+            onDismissRequest = { showIsolation = false },
+            title = { Text(AppLang.bi(isEn, "对话隔离", "Chat isolation")) },
+            text = {
+                IsolationToggles(
+                    isEn = isEn,
+                    sync = chat.syncToOtherDevices,
+                    isolated = chat.memoryIsolated,
+                    onChange = { sync, isolated, deleteRemote ->
+                        onUpdateChat(
+                            applyDirectIsolation(chat, sync, isolated, deleteRemote),
+                        )
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showIsolation = false }) {
+                    Text(AppLang.bi(isEn, "完成", "Done"))
+                }
             },
         )
     }

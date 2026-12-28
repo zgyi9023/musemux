@@ -26,7 +26,7 @@ test("aggregateUsageLedger filters date ranges and merges Muse + BYOK rows", () 
         museAccounts: {
           acc1: {
             accountId: "acc1",
-            alias: "主号",
+            alias: "主账号",
             turns: 5,
             estimatedInputTokens: 500,
             estimatedOutputTokens: 1200,
@@ -53,7 +53,7 @@ test("aggregateUsageLedger filters date ranges and merges Muse + BYOK rows", () 
         museAccounts: {
           acc1: {
             accountId: "acc1",
-            alias: "主号",
+            alias: "主账号",
             turns: 2,
             estimatedInputTokens: 300,
             estimatedOutputTokens: 700,
@@ -106,7 +106,7 @@ test("aggregateUsageLedger filters date ranges and merges Muse + BYOK rows", () 
   assert.equal(all.byokRows[0].totalTokens, 5000);
 
   const csv = usageSummaryToCsv(all);
-  assert.match(csv, /muse_account,muse_web,主号,acc1,7,800,1900,2700,17,estimated/);
+  assert.match(csv, /muse_account,muse_web,主账号,acc1,7,800,1900,2700,17,estimated/);
   assert.match(csv, /byok_external,muse_code,OpenRouter,gemini-2\.5-pro,6,3500,1500,5000,,exact/);
   assert.equal(formatCompactTokens(1_250_000), "1.25M");
   assert.equal(formatCompactTokens(12_340), "12.3K");

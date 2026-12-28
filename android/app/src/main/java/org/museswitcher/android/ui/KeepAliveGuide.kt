@@ -34,10 +34,18 @@ object KeepAliveGuide {
         val keepAliveServiceRunning: Boolean,
         val autostartPageAvailable: Boolean,
         val manufacturer: String,
+        /** System importance of the 审批通知 channel; null pre-O or when
+         *  the channel has not been created yet. IMPORTANCE_NONE (0)
+         *  means the user muted approvals in system settings. */
+        val approvalChannelImportance: Int? = null,
     ) {
+        val approvalChannelMuted: Boolean
+            get() = approvalChannelImportance ==
+                NotificationManager.IMPORTANCE_NONE
         /** Items that block approval notifications while backgrounded. */
         fun incomplete(paired: Boolean): List<String> = buildList {
             if (!notificationGranted) add("notification")
+            if (approvalChannelMuted) add("approval_channel")
             if (!batteryIgnored) add("battery")
             if (paired && !keepAliveSwitchOn) add("keepalive")
         }
@@ -63,6 +71,9 @@ object KeepAliveGuide {
             keepAliveServiceRunning = RemoteKeepAliveService.isRunning,
             autostartPageAvailable = autostartIntent(context) != null,
             manufacturer = Build.MANUFACTURER?.trim().orEmpty(),
+            approvalChannelImportance =
+                org.museswitcher.android.data.MuseNotificationHelper
+                    .approvalChannelImportance(context),
         )
     }
 
@@ -74,6 +85,26 @@ object KeepAliveGuide {
             appDetailsIntent(context)
         }
         startSafely(context, intent)
+    }
+
+    /** Jump straight to the system page for the 审批通知 channel
+     *  (importance / sound / vibration / heads-up / lock screen). The
+     *  channel is created first so the page always exists. */
+    fun openApprovalChannelSettings(context: Context, isEn: Boolean) {
+        org.museswitcher.android.data.MuseNotificationHelper
+            .ensureApprovalChannel(context, isEn)
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(
+                    Settings.EXTRA_CHANNEL_ID,
+                    org.museswitcher.android.data.MuseNotificationHelper
+                        .APPROVAL_CHANNEL_ID,
+                )
+        } else {
+            appDetailsIntent(context)
+        }
+        if (!startSafely(context, intent)) openNotificationSettings(context)
     }
 
     /** Direct exemption request dialog; falls back to the system list. */

@@ -207,6 +207,38 @@ func cookieSpec(from cookie: HTTPCookie) -> CookieSpec {
   )
 }
 
+/// 1.13.7 login-sync cookie whitelist. Deliberately much narrower than
+/// the import allowlist: only muse.ai / meta.com (incl. subdomains),
+/// only auth-looking names or HttpOnly cookies, never analytics /
+/// device / preference noise, never expired. Everything else stays on
+/// the Mac. Values are never logged anywhere in this path.
+func isLoginSyncCookie(_ spec: CookieSpec, nowSec: Double = Date().timeIntervalSince1970) -> Bool {
+  let domain = spec.domain.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard hostMatchesDomain(domain, "muse.ai") || hostMatchesDomain(domain, "meta.com") else {
+    return false
+  }
+  let name = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !name.isEmpty, name.count <= 128,
+        !name.contains(where: { $0 == ";" || $0 == "=" || $0 == " " || $0.isNewline }),
+        !spec.value.isEmpty, spec.value.count <= 8192,
+        !spec.value.contains(where: { $0 == ";" || $0.isNewline })
+  else { return false }
+  if let exp = spec.expirationDate, spec.session != true, exp <= nowSec { return false }
+  if isNoiseCookieName(name) { return false }
+  return isAuthCookieName(name) || spec.httpOnly
+}
+
+func filterLoginSyncCookies(_ cookies: [CookieSpec]) -> [CookieSpec] {
+  var seen: Set<String> = []
+  var out: [CookieSpec] = []
+  for c in cookies where isLoginSyncCookie(c) {
+    let key = "\(c.domain.lowercased())|\(c.path)|\(c.name)"
+    if seen.insert(key).inserted { out.append(c) }
+    if out.count >= 64 { break }
+  }
+  return out
+}
+
 func formatCookiesAsNetscape(_ cookies: [CookieSpec]) -> String {
   var lines = ["# Netscape HTTP Cookie File", "# Exported by MuseMux"]
   for c in cookies {

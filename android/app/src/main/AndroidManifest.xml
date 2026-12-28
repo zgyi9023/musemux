@@ -6,6 +6,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Remote pairing QR scan; optional hardware, paste/manual fallback exists -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Voice input (speech-to-text into the composer; never auto-sent)
+         and in-page dictation on muse.ai. Requested at runtime on
+         first use of the mic button / page dictation. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <!-- Remote keep-alive foreground service (user opt-in only) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -13,6 +18,16 @@
     <!-- Keep-alive guide: user may exempt MuseMux from battery optimization
          so approval notifications can arrive while backgrounded. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Package visibility for system speech recognition (voice input) -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"

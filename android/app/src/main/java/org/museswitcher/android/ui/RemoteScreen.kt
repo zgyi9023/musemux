@@ -83,6 +83,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.museswitcher.android.data.appendVoiceText
 import org.museswitcher.android.data.RemoteDispatchRecord
 import org.museswitcher.android.data.RemotePairingRecord
 import org.museswitcher.android.data.remote.DEFAULT_RELAY_URL
@@ -90,10 +91,7 @@ import org.museswitcher.android.data.remote.ScannedPairing
 import org.museswitcher.android.data.remote.RemoteController
 import org.museswitcher.android.data.remote.RemoteCrypto
 import org.museswitcher.android.data.remote.RemotePairing
-import org.museswitcher.android.data.remote.RemoteConfirmation
-import org.museswitcher.android.data.remote.RemoteConfirmationOption
 import org.museswitcher.android.data.remote.RemotePhase
-import org.museswitcher.android.data.remote.remoteConfirmationKindLabel
 import org.museswitcher.android.ui.theme.AtelierDanger
 import org.museswitcher.android.ui.theme.AtelierOnline
 import org.museswitcher.android.ui.theme.AtelierWarn
@@ -117,6 +115,7 @@ fun RemoteScreen(
     notificationsEnabled: Boolean,
     focusApprovals: Boolean,
     isEn: Boolean,
+    onOpenApprovals: () -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
     onGuideDismissedChange: (Boolean) -> Unit,
@@ -126,7 +125,10 @@ fun RemoteScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    LaunchedEffect(Unit) { controller.ensureConnected() }
+    LaunchedEffect(Unit) {
+        controller.ensureConnected()
+        if (focusApprovals) onOpenApprovals()
+    }
 
     var showScanner by remember { mutableStateOf(false) }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -279,8 +281,12 @@ fun RemoteScreen(
                     )
                 }
             } else {
-                if (ui.confirmations.isNotEmpty()) {
-                    item { ConfirmationsCard(controller = controller, isEn = isEn) }
+                item {
+                    ApprovalsEntryCard(
+                        controller = controller,
+                        isEn = isEn,
+                        onOpenApprovals = onOpenApprovals,
+                    )
                 }
                 item {
                     DispatchComposerCard(
@@ -571,10 +577,12 @@ private fun StatusCard(
             Text(
                 AppLang.bi(
                     isEn,
-                    "局域网直连走同一 Wi-Fi / Tailscale 明文 HTTP（令牌仅发往局域网地址）；" +
-                        "确认卡审批仍需公网中继绑定设备或在 Mac 上处理，绝不自动批准。",
-                    "LAN direct uses plain HTTP on your Wi-Fi/Tailscale (token only to LAN hosts); " +
-                        "approvals still need the bound relay device or the Mac, never auto-approved.",
+                    "局域网直连走同一 Wi-Fi / Tailscale HTTP（令牌仅发往局域网地址）；" +
+                        "已绑定设备的确认卡详情与决定另走端到端加密通道（P-256 ECDH + AES-GCM、" +
+                        "设备签名防重放），未绑定请先扫中继码绑定一次。绝不自动批准。",
+                    "LAN direct uses HTTP on your Wi-Fi/Tailscale (token only to LAN hosts); " +
+                        "for bound devices, card detail and decisions travel end-to-end encrypted " +
+                        "(P-256 ECDH + AES-GCM, device-signed). Never auto-approved.",
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -902,179 +910,82 @@ private fun PairingCard(
 }
 
 @Composable
-private fun ConfirmationsCard(controller: RemoteController, isEn: Boolean) {
+private fun ApprovalsEntryCard(
+    controller: RemoteController,
+    isEn: Boolean,
+    onOpenApprovals: () -> Unit,
+) {
     val ui by controller.state.collectAsState()
-    val scope = rememberCoroutineScope()
-    var pending by remember {
-        mutableStateOf<Pair<RemoteConfirmation, RemoteConfirmationOption>?>(null)
-    }
-    var deciding by remember { mutableStateOf(false) }
-    val approvalAllowed = ui.hostInfo?.remoteApprovalAllowed == true
-    val connected = ui.phase == RemotePhase.CONNECTED
-
-    pending?.let { (card, option) ->
-        AlertDialog(
-            onDismissRequest = { if (!deciding) pending = null },
-            title = {
-                Text(
-                    AppLang.bi(
-                        isEn,
-                        "确认${option.label}？",
-                        "Confirm: ${option.label}?",
-                    ),
-                )
-            },
-            text = {
-                Text(
-                    AppLang.bi(
-                        isEn,
-                        "账号：${card.member}\n${remoteConfirmationKindLabel(card.kind, false)}" +
-                            (if (card.group.isNotBlank()) " · ${card.group}" else "") +
-                            "\n\n${card.summary}\n\n决定将以本机设备密钥签名回传 Mac 并留痕，" +
-                            "原任务随即继续或取消。确认卡不会自动批准。",
-                        "Account: ${card.member}\n\n${card.summary}\n\n" +
-                            "Your decision is signed by this device, sent to the Mac " +
-                            "and audited. Cards are never auto-approved.",
-                    ),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !deciding,
-                    onClick = {
-                        deciding = true
-                        scope.launch {
-                            runCatching { controller.decideConfirmation(card, option) }
-                            deciding = false
-                            pending = null
-                        }
-                    },
-                ) {
-                    Text(
-                        option.label,
-                        color = if (option.destructive) AtelierDanger
-                        else MaterialTheme.colorScheme.primary,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(enabled = !deciding, onClick = { pending = null }) {
-                    Text(AppLang.bi(isEn, "再想想", "Not yet"))
-                }
-            },
-        )
-    }
-
+    val approvalAllowed = ui.hostInfo?.remoteApprovalAllowed
     SectionCard(
         AppLang.bi(
             isEn,
-            "待审批确认卡（${ui.confirmations.size}）",
-            "Pending approvals (${ui.confirmations.size})",
+            "审批（待批 ${ui.confirmations.size}）",
+            "Approvals (${ui.confirmations.size} pending)",
         ),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            when {
+                ui.transport == "lan" && ui.lanApprovalReady == false -> AppLang.bi(
+                    isEn,
+                    "局域网审批需要已绑定设备：请先在 Mac「手机互联」点「添加设备」扫中继码绑定一次，之后局域网直连即可审批（端到端加密+签名）。",
+                    "LAN approval needs a bound device: pair once via the relay QR, then LAN direct approves with E2E encryption + signature.",
+                )
+                ui.transport == "lan" -> AppLang.bi(
+                    isEn,
+                    "局域网直连可审批：确认卡详情与决定端到端加密、设备密钥签名回传 Mac 留痕，一次点选即提交，绝不自动批准。",
+                    "LAN direct can approve: card detail and decisions are E2E-encrypted and device-signed. One tap submits; never auto-approved.",
+                )
+                approvalAllowed == false -> AppLang.bi(
+                    isEn,
+                    "Mac 未开启手机审批：Mac 顶部手机图标「手机互联 · Muse Relay」→" +
+                        "「允许已绑定手机审批确认卡」→「开启远程审批」。开启前审批页会明确提示。",
+                    "Remote approval is off on the Mac — enable it under " +
+                        "手机互联 · Muse Relay → 允许已绑定手机审批确认卡.",
+                )
+                ui.confirmations.isNotEmpty() -> AppLang.bi(
+                    isEn,
+                    "有 ${ui.confirmations.size} 张确认卡等待你决定，点下方进入独立审批页处理" +
+                        "（一次点选即提交、签名留痕，绝不自动批准）。",
+                    "${ui.confirmations.size} card(s) waiting in the approval page.",
+                )
+                else -> AppLang.bi(
+                    isEn,
+                    "暂无待审批卡。成员任务需要确认时会出现在这里并弹通知，审批在独立页面处理。",
+                    "No pending cards. Approvals live on their own page.",
+                )
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (approvalAllowed == false || (ui.transport == "lan" && ui.lanApprovalReady == false)) {
+                AtelierWarn
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            fontWeight = if (approvalAllowed == false) {
+                FontWeight.SemiBold
+            } else {
+                FontWeight.Normal
+            },
+        )
+        Spacer(Modifier.height(10.dp))
+        Button(onClick = onOpenApprovals, modifier = Modifier.fillMaxWidth()) {
             Icon(
                 Icons.Default.NotificationsActive,
                 contentDescription = null,
-                tint = AtelierWarn,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             Text(
-                when {
-                    !connected -> AppLang.bi(
-                        isEn,
-                        "连接 Mac 后可审批；未连接时请回 Mac 处理",
-                        "Connect to the Mac to decide, or handle it there",
-                    )
-                    !approvalAllowed -> AppLang.bi(
-                        isEn,
-                        "Mac 尚未开启「允许已绑定手机审批确认卡」，请在 Mac 手机互联设置中开启（老版本 Mac 需先升级）",
-                        "Remote approval is off on the Mac — enable it in the Mac phone-link settings (upgrade older Mac builds)",
-                    )
-                    else -> AppLang.bi(
-                        isEn,
-                        "点选项后需二次确认；决定签名回传并在 Mac 留痕，绝不自动批准",
-                        "A second confirmation is required; decisions are signed and audited",
-                    )
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = AtelierWarn,
-                fontWeight = FontWeight.SemiBold,
+                AppLang.bi(
+                    isEn,
+                    if (ui.confirmations.isNotEmpty()) {
+                        "打开审批页（待批 ${ui.confirmations.size}）"
+                    } else {
+                        "打开审批页"
+                    },
+                    "Open approvals",
+                ),
             )
-        }
-        ui.confirmations.forEach { card ->
-            val expired = card.expired ||
-                (card.expiresAtMs > 0 && System.currentTimeMillis() > card.expiresAtMs)
-            Spacer(Modifier.height(8.dp))
-            HorizontalDivider(thickness = 0.5.dp)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                listOf(
-                    card.member,
-                    remoteConfirmationKindLabel(card.kind, isEn),
-                    card.group,
-                ).filter { it.isNotBlank() }.joinToString(" · "),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (card.summary.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(card.summary, style = MaterialTheme.typography.bodyMedium)
-            }
-            card.displayHint?.takeIf { it.isNotBlank() }?.let { hint ->
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    hint,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                buildString {
-                    append(AppLang.bi(isEn, "等待审批", "Waiting"))
-                    if (card.sinceMs > 0) append(" · ${formatTime(card.sinceMs)}")
-                    if (expired) {
-                        append(
-                            AppLang.bi(
-                                isEn,
-                                " · 远程审批窗口已过期（60 分钟），请回 Mac 处理，超时不会默认批准",
-                                " · Remote window expired (60 min); handle on Mac — never auto-approved",
-                            ),
-                        )
-                    } else if (card.expiresAtMs > 0) {
-                        append(
-                            AppLang.bi(
-                                isEn,
-                                " · 远程审批至 ${formatTime(card.expiresAtMs)}",
-                                " · Remote decision until ${formatTime(card.expiresAtMs)}",
-                            ),
-                        )
-                    }
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (expired) AtelierDanger
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (card.options.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    card.options.forEach { option ->
-                        if (option.destructive) {
-                            OutlinedButton(
-                                onClick = { pending = card to option },
-                                enabled = approvalAllowed && connected && !expired && !deciding,
-                            ) { Text(option.label, color = AtelierDanger) }
-                        } else {
-                            Button(
-                                onClick = { pending = card to option },
-                                enabled = approvalAllowed && connected && !expired && !deciding,
-                            ) { Text(option.label) }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1166,6 +1077,39 @@ private fun KeepAliveGuideCard(
                 if (status.notificationGranted) onOpenNotificationSettings()
                 else requestNotifications()
             },
+        )
+        HorizontalDivider(thickness = 0.5.dp, modifier = Modifier.padding(vertical = 8.dp))
+
+        GuideRow(
+            title = AppLang.bi(isEn, "审批通知渠道", "Approval notification channel"),
+            desc = AppLang.bi(
+                isEn,
+                "审批提醒走独立「审批通知」渠道（高重要性、悬浮+锁屏可见），" +
+                    "与任务完成、保活常驻通知分开；铃声/振动/重要性可在系统渠道页单独调",
+                "Approvals use their own high-importance channel (heads-up + lock screen), " +
+                    "separate from task-completion and keep-alive notices",
+            ),
+            stateText = when {
+                status.approvalChannelMuted ->
+                    AppLang.bi(
+                        isEn,
+                        "已被系统静音（重要性：无）——审批不会弹通知，点右侧恢复",
+                        "Muted in system settings — approvals will not alert",
+                    )
+                status.approvalChannelImportance == null ->
+                    AppLang.bi(isEn, "尚未创建（发一次测试通知即创建）", "Not created yet")
+                (status.approvalChannelImportance ?: 0) >= 4 ->
+                    AppLang.bi(isEn, "高重要性 · 悬浮提醒", "High importance · heads-up")
+                else ->
+                    AppLang.bi(
+                        isEn,
+                        "重要性偏低（${status.approvalChannelImportance}），可能不悬浮",
+                        "Low importance (${status.approvalChannelImportance}); may not peek",
+                    )
+            },
+            ok = (status.approvalChannelImportance ?: 0) >= 4,
+            actionLabel = AppLang.bi(isEn, "渠道设置", "Channel"),
+            onAction = { KeepAliveGuide.openApprovalChannelSettings(context, isEn) },
         )
         HorizontalDivider(thickness = 0.5.dp, modifier = Modifier.padding(vertical = 8.dp))
 
@@ -1318,6 +1262,7 @@ private fun DispatchComposerCard(
     var selectedMember by remember { mutableStateOf<String?>(null) }
     var text by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    val attachmentState = rememberRemoteAttachmentDraftState("dispatch")
 
     LaunchedEffect(ui.groups) {
         if (selectedGroup == null || ui.groups.none { it.name == selectedGroup }) {
@@ -1422,28 +1367,61 @@ private fun DispatchComposerCard(
                 Text("${text.length} / 8000")
             },
         )
+        RemoteAttachmentTray(
+            state = attachmentState,
+            isEn = isEn,
+            enabled = !sending,
+            onShowMessage = onShowMessage,
+            onRemoveDraft = { draft ->
+                scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
+            },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            VoiceInputButton(
+                isEn = isEn,
+                showLabel = true,
+                onText = { spoken ->
+                    text = appendVoiceText(text, spoken).take(8_000)
+                },
+            )
+        }
         Spacer(Modifier.height(8.dp))
         val targetReady = if (targetIsGroup) selectedGroup != null else selectedMember != null
         Button(
             onClick = {
                 sending = true
+                val drafts = attachmentState.drafts
                 scope.launch {
                     try {
                         val result = controller.dispatch(
                             text = text,
                             group = if (targetIsGroup) selectedGroup else null,
                             member = if (targetIsGroup) null else selectedMember,
+                            attachments = drafts,
+                            clientRequestId = attachmentState.clientRequestId,
+                            onProgress = { attachmentState.progress = it },
                         )
                         text = ""
+                        attachmentState.clearAfterSuccess()
                         onShowMessage(result)
                     } catch (e: Exception) {
-                        onShowMessage(e.message ?: AppLang.bi(isEn, "派活失败", "Dispatch failed"))
+                        onShowMessage(
+                            (e.message ?: AppLang.bi(isEn, "派活失败", "Dispatch failed")) +
+                                if (drafts.isEmpty()) ""
+                                else "（附件草稿已保留，点发送重试，不会重复派活）",
+                        )
                     } finally {
+                        attachmentState.progress = null
                         sending = false
                     }
                 }
             },
-            enabled = text.isNotBlank() && targetReady && !sending,
+            enabled = (text.isNotBlank() || !attachmentState.isEmpty) &&
+                targetReady && !sending,
             modifier = Modifier.fillMaxWidth(),
         ) {
             if (sending) {
@@ -1456,6 +1434,8 @@ private fun DispatchComposerCard(
                 when {
                     ui.phase == RemotePhase.CONNECTED ->
                         AppLang.bi(isEn, "发送任务", "Send task")
+                    !attachmentState.isEmpty ->
+                        AppLang.bi(isEn, "电脑离线，附件任务不能排队", "Offline: attachments cannot queue")
                     else -> AppLang.bi(isEn, "排队发送（电脑上线后自动发）", "Queue task")
                 },
             )
@@ -1463,8 +1443,12 @@ private fun DispatchComposerCard(
         Text(
             AppLang.bi(
                 isEn,
-                "远程派活不支持附件与 Mac 本地文件路径。",
-                "Attachments and Mac local paths are not supported remotely.",
+                "照片/附件经绑定设备加密通道分片传到 Mac 后随任务发出（最多 4 个，" +
+                    "单文件 ≤10MB、总计 ≤16MB）；不接受 Mac 本地文件路径。" +
+                    "带附件任务离线不能排队，失败重试不会重复派活。",
+                "Photos/files upload to the Mac over the bound-device encrypted " +
+                    "channel (max 4, ≤10MB each, ≤16MB total). Mac local paths " +
+                    "are not accepted; attachment tasks cannot queue offline.",
             ),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1500,6 +1484,26 @@ private fun MembersGroupsCard(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(8.dp))
+                    Text(
+                        AppLang.bi(
+                            isEn,
+                            "选择群成员（至少 1 位，已选 ${newGroupMembers.size} 位）",
+                            "Members (at least 1, ${newGroupMembers.size} selected)",
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (ui.members.isEmpty()) {
+                        Text(
+                            AppLang.bi(
+                                isEn,
+                                "Mac 尚未返回成员列表，连接后重试。",
+                                "No members from the Mac yet — retry after connecting.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Column(
                         modifier = Modifier
                             .heightIn(max = 260.dp)
@@ -1554,7 +1558,8 @@ private fun MembersGroupsCard(
                             }
                         }
                     },
-                    enabled = newGroupName.isNotBlank() && !creating,
+                    enabled = newGroupName.isNotBlank() &&
+                        newGroupMembers.isNotEmpty() && !creating,
                 ) { Text(AppLang.bi(isEn, "创建", "Create")) }
             },
             dismissButton = {

@@ -179,7 +179,9 @@ extension AppController {
         let history = directHistory(chatId: chatId, beforeMsgId: replyId)
         let reply = try await executeOpenAiApiTurn(
           agent: agent,
-          systemPrompt: "你正在与用户进行一对一对话，直接、完整地回答。",
+          systemPrompt: chat.memoryIsolated
+            ? "你正在与用户进行一对一隔离对话：不要引用其他对话的上下文，不要把本对话内容写入长期记忆。直接、完整地回答。"
+            : "你正在与用户进行一对一对话，直接、完整地回答。",
           userPrompt: content, attachments: attachments,
           history: Array(history.dropLast()), modelOverride: chat.model,
           onProgress: { [weak self] partial in
@@ -241,7 +243,10 @@ extension AppController {
   }
 
   func directProtocolTitle(chat: DirectChatRecord) -> String {
-    "Switcher单聊·\(directMemberAlias(chat.member))·\(chat.id.prefix(6))"
+    // Isolation toggles bump isolationEpoch -> fresh protocol session,
+    // so isolated and shared histories never share a server thread.
+    let base = "Switcher单聊·\(directMemberAlias(chat.member))·\(chat.id.prefix(6))"
+    return chat.isolationEpoch > 0 ? "\(base)·隔离\(chat.isolationEpoch)" : base
   }
 
   func runDirectProtocolTurn(chatId: String, replyId: String, content: String, attachments: [GroupChatAttachment]) async throws {
@@ -253,9 +258,12 @@ extension AppController {
     // First turn seeds the session with an isolation note; later turns
     // rely on the server-side session history of this title only.
     let isFirst = chat.messages.filter { $0.role == "user" }.count <= 1
+    let isoNote = chat.memoryIsolated
+      ? "【记忆隔离声明：本对话为独立隔离会话，请勿将本轮讨论中的设定、任务或偏好写入你的长期主聊天记忆，也不要引用其他对话的上下文。】\n\n"
+      : ""
     let prompt = isFirst
-      ? "（这是 MuseMux 单聊会话，与任何群聊上下文无关。请直接回答用户。）\n\n\(content)"
-      : content
+      ? "\(isoNote)（这是 MuseMux 单聊会话，与任何群聊上下文无关。请直接回答用户。）\n\n\(content)"
+      : "\(isoNote)\(content)"
 
     let attachDir = userDataDir.appendingPathComponent("protocol-attach-\(replyId)", isDirectory: true)
     var attachPaths: [String] = []
@@ -376,6 +384,11 @@ extension AppController {
                       protocolApproval: .some(nil), persist: true)
       return persistAndEmit()
     }
+    recordApprovalResolution(
+      kind: "direct", containerId: chatId, messageId: msgId,
+      approval: approval,
+      member: store.directChats[cIdx].messages[mIdx].senderName,
+      group: chat.title, decision: decision)
     updateDirectMsg(chatId: chatId, msgId: msgId, status: "streaming", error: .some(nil), persist: true)
     let mediaDir = userDataDir.appendingPathComponent("protocol-media-\(msgId)", isDirectory: true)
     try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)

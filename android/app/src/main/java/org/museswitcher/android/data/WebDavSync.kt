@@ -291,6 +291,7 @@ object WebDavSync {
                 apkSha256Url = shaAsset?.browserDownloadUrl,
                 apkSizeBytes = apkAsset?.size ?: 0L,
                 hasUpdate = compareSemver(remoteVer, currentVersion) > 0,
+                checkedAtMs = System.currentTimeMillis(),
             )
         }
     }

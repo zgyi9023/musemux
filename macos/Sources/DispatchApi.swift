@@ -8,6 +8,7 @@ import Network
 /// suspend (status surfaces waiting_confirmation), never auto-approved.
 final class DispatchApiServer: @unchecked Sendable {
   static let port = 18422
+  let listenPort: Int
   private let queue = DispatchQueue(label: "com.museswitcher.dispatch.api", qos: .userInitiated)
   private var listener: NWListener?
   private(set) var running = false
@@ -21,9 +22,19 @@ final class DispatchApiServer: @unchecked Sendable {
   var onDispatch: (([String: Any]) async throws -> [String: Any])?
   var onStatus: ((String) async -> [String: Any]?)?
   var onNudge: ((String, String?) async throws -> [String: Any])?
+  // 1.13.0 read-only single-chat endpoints (query params dict).
+  var onSessions: (([String: String]) async throws -> [String: Any])?
+  var onMessages: (([String: String]) async throws -> [String: Any])?
 
-  init(userDataDir: URL) {
+  init(userDataDir: URL, port: Int = DispatchApiServer.port) {
     tokenFile = userDataDir.appendingPathComponent("dispatch-api-token")
+    listenPort = port
+  }
+
+  /// Pagination clamp shared by the read-only endpoints.
+  static func clampLimit(_ raw: String?, default def: Int, max cap: Int) -> Int {
+    guard let raw, let v = Int(raw) else { return def }
+    return max(1, min(cap, v))
   }
 
   func ensureToken() -> Bool {
@@ -45,7 +56,7 @@ final class DispatchApiServer: @unchecked Sendable {
     do {
       let params = NWParameters.tcp
       params.allowLocalEndpointReuse = true
-      guard let nwPort = NWEndpoint.Port(rawValue: UInt16(Self.port)) else { return }
+      guard let nwPort = NWEndpoint.Port(rawValue: UInt16(listenPort)) else { return }
       params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
       let l = try NWListener(using: params)
       l.stateUpdateHandler = { [weak self] state in
@@ -97,7 +108,10 @@ final class DispatchApiServer: @unchecked Sendable {
     receive()
   }
 
-  struct Request { var method: String; var path: String; var headers: [String: String]; var body: Data }
+  struct Request {
+    var method: String; var path: String; var query: [String: String]
+    var headers: [String: String]; var body: Data
+  }
 
   static func parseRequest(_ data: Data) -> Request? {
     guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)) else { return nil }
@@ -118,8 +132,20 @@ final class DispatchApiServer: @unchecked Sendable {
     let contentLength = Int(headers["content-length"] ?? "0") ?? 0
     guard data.count - bodyStart >= contentLength else { return nil }
     let body = contentLength > 0 ? data.subdata(in: bodyStart..<(bodyStart + contentLength)) : Data()
-    let path = parts[1].split(separator: "?").first.map(String.init) ?? parts[1]
-    return Request(method: parts[0], path: path, headers: headers, body: body)
+    let target = parts[1]
+    let path = target.split(separator: "?").first.map(String.init) ?? target
+    var query: [String: String] = [:]
+    if let qIdx = target.firstIndex(of: "?") {
+      let qs = String(target[target.index(after: qIdx)...])
+      for pair in qs.split(separator: "&") {
+        let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+        guard let k = kv.first, !k.isEmpty else { continue }
+        let v = kv.count > 1 ? kv[1] : ""
+        query[k.removingPercentEncoding ?? k] =
+          v.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? v
+      }
+    }
+    return Request(method: parts[0], path: path, query: query, headers: headers, body: body)
   }
 
   private func route(_ conn: NWConnection, _ req: Request) async {
@@ -129,7 +155,15 @@ final class DispatchApiServer: @unchecked Sendable {
     do {
       switch (req.method, req.path) {
       case ("GET", "/health"):
-        respond(conn, status: 200, obj: ["ok": true, "service": "switcher-dispatch", "port": Self.port])
+        respond(conn, status: 200, obj: ["ok": true, "service": "switcher-dispatch", "port": listenPort,
+                                         "version": "1.13.9",
+                                         "readOnly": ["sessions", "messages"]])
+      case ("GET", "/sessions"), ("GET", "/chats"):
+        guard let onSessions else { throw AppError("sessions unavailable") }
+        respond(conn, status: 200, obj: try await onSessions(req.query))
+      case ("GET", "/messages"), ("GET", "/chats/messages"):
+        guard let onMessages else { throw AppError("messages unavailable") }
+        respond(conn, status: 200, obj: try await onMessages(req.query))
       case ("GET", "/members"):
         respond(conn, status: 200, obj: await onMembers?() ?? ["members": []])
       case ("GET", "/groups"):

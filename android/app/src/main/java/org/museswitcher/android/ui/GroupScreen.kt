@@ -82,6 +82,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.museswitcher.android.data.appendVoiceText
+import org.museswitcher.android.data.applyGroupIsolation
 import org.museswitcher.android.data.AccountRecord
 import org.museswitcher.android.data.AppSettings
 import org.museswitcher.android.data.GroupChatAttachment
@@ -124,6 +126,7 @@ private fun workflowLabel(mode: String, isEn: Boolean): String {
 
 @Composable
 fun GroupScreen(
+    imeVisible: Boolean = false,
     snackbarHostState: SnackbarHostState,
     accounts: List<AccountRecord>,
     externalAgents: List<ExternalAgentRecord> = emptyList(),
@@ -235,6 +238,7 @@ fun GroupScreen(
         }
     } else {
         GroupChatPane(
+            imeVisible = imeVisible,
             snackbarHostState = snackbarHostState,
             group = activeGroup,
             accounts = accounts,
@@ -419,6 +423,10 @@ private fun GroupListCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 BadgeChip(workflowLabel(group.workflowMode, isEn), MaterialTheme.colorScheme.primary)
+                isolationLabel(isEn, group.syncToOtherDevices, group.memoryIsolated)?.let {
+                    Spacer(Modifier.width(6.dp))
+                    BadgeChip(it, AtelierDanger)
+                }
                 if (waiting > 0) {
                     Spacer(Modifier.width(6.dp))
                     BadgeChip(
@@ -646,6 +654,7 @@ private fun CreateGroupDialog(
 
 @Composable
 private fun GroupChatPane(
+    imeVisible: Boolean = false,
     snackbarHostState: SnackbarHostState,
     group: GroupChatRecord,
     accounts: List<AccountRecord>,
@@ -740,6 +749,7 @@ private fun GroupChatPane(
             listState.animateScrollToItem(group.messages.size - 1)
         }
     }
+    ScrollToLatestOnIme(listState, group.messages.size, imeVisible)
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -753,7 +763,9 @@ private fun GroupChatPane(
                         AppLang.bi(isEn, " · 协议优先", " · protocol first")
                     } else {
                         AppLang.bi(isEn, " · DOM", " · DOM")
-                    },
+                    } +
+                    (isolationLabel(isEn, group.syncToOtherDevices, group.memoryIsolated)
+                        ?.let { " · $it" } ?: ""),
                 onBack = onBack,
                 actions = {
                     if (anyRunning) {
@@ -926,6 +938,10 @@ private fun GroupChatPane(
                                 contentDescription = AppLang.bi(isEn, "添加附件（图片/视频/文件）", "Attach file"),
                             )
                         }
+                        VoiceInputButton(
+                            isEn = isEn,
+                            onText = { spoken -> composer = appendVoiceText(composer, spoken) },
+                        )
                         OutlinedTextField(
                             value = composer,
                             onValueChange = { composer = it },
@@ -1354,6 +1370,11 @@ private fun GroupSettingsDialog(
     var name by remember(group.id) { mutableStateOf(group.name) }
     var mode by remember(group.id) { mutableStateOf(group.workflowMode) }
     var sharedContext by remember(group.id) { mutableStateOf(group.sharedContext) }
+    var isoSync by remember(group.id) { mutableStateOf(group.syncToOtherDevices) }
+    var isoMem by remember(group.id) { mutableStateOf(group.memoryIsolated) }
+    var isoDeleteRemote by remember(group.id) {
+        mutableStateOf<Boolean?>(null)
+    }
     val selected = remember(group.id) {
         mutableStateListOf<String>().apply {
             addAll(group.members.filter { it.kind == "muse" }.map { it.id })
@@ -1561,6 +1582,27 @@ private fun GroupSettingsDialog(
                 HorizontalDivider()
                 Spacer(Modifier.height(10.dp))
                 Text(
+                    AppLang.bi(isEn, "对话隔离", "Chat isolation"),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                IsolationToggles(
+                    isEn = isEn,
+                    sync = isoSync,
+                    isolated = isoMem,
+                    onChange = { sync, isolated, deleteRemote ->
+                        if (sync != null) {
+                            isoSync = sync
+                            if (!sync && isolated == null) isoMem = true
+                            isoDeleteRemote = deleteRemote
+                        }
+                        if (isolated != null) isoMem = isolated
+                    },
+                )
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(10.dp))
+                Text(
                     AppLang.bi(isEn, "协议通道开关", "Protocol channel"),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
@@ -1609,7 +1651,8 @@ private fun GroupSettingsDialog(
                     (selected.isNotEmpty() || selectedExternal.isNotEmpty()),
                 onClick = {
                     onSave(
-                        group.copy(
+                        applyGroupIsolation(
+                            group.copy(
                             name = name.trim(),
                             members = selected.map { MemberKey.muse(it) } +
                                 selectedExternal.toList(),
@@ -1619,6 +1662,10 @@ private fun GroupSettingsDialog(
                             memberRoles = roles
                                 .filter { it.first in selected && it.second.isNotBlank() }
                                 .map { GroupMemberRole(MemberKey.muse(it.first), it.second.trim()) },
+                            ),
+                            sync = isoSync,
+                            isolated = isoMem,
+                            deleteRemoteCopy = isoDeleteRemote,
                         ),
                     )
                 },

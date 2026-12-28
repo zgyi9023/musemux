@@ -294,7 +294,7 @@ describe("Encrypted backup, legacy extension import, site adapters & external tr
         p_1: {
           id: "p_1",
           name: "老账号A",
-          note: "主号",
+          note: "主账号",
           savedAt: 1700000000000,
           cookies: [{ name: "sid", value: "xyz", domain: ".muse.ai", path: "/", secure: true, httpOnly: true }],
         },

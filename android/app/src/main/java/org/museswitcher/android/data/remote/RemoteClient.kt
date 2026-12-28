@@ -1,6 +1,9 @@
 package org.museswitcher.android.data.remote
 
 import android.content.Context
+import android.util.Base64
+import java.io.File
+import java.security.MessageDigest
 import android.content.Intent
 import android.os.Build
 import java.security.KeyPair
@@ -43,6 +46,7 @@ import org.museswitcher.android.data.MuseJson
 import org.museswitcher.android.data.PersistedAppState
 import org.museswitcher.android.data.RemoteDispatchRecord
 import org.museswitcher.android.data.RemoteDispatchReplyRecord
+import org.museswitcher.android.data.LocalApprovalHistoryRecord
 import org.museswitcher.android.data.RemoteLanPairingRecord
 import org.museswitcher.android.data.RemotePairingRecord
 import org.museswitcher.android.data.RemoteQueuedDispatch
@@ -77,6 +81,16 @@ data class RemoteUiState(
     val members: List<RemoteMember> = emptyList(),
     val groups: List<RemoteGroup> = emptyList(),
     val confirmations: List<RemoteConfirmation> = emptyList(),
+    /** Already-decided cards (Mac audit), newest first. Never mixed
+     *  into the pending list; shown collapsed on the approval page. */
+    val approvalHistory: List<RemoteApprovalHistory> = emptyList(),
+    /** Last decide failure per cardId, kept across reconnects so the
+     *  approval page can show the reason and offer retry. */
+    val approvalErrors: Map<String, String> = emptyMap(),
+    /** Cards with a decide RPC in flight (button spinner state). */
+    val decidingCardIds: Set<String> = emptySet(),
+    /** Last time a bound/LAN session was established (0 = never). */
+    val lastConnectedAtMs: Long = 0L,
     val refreshing: Boolean = false,
     val lastSyncAtMs: Long = 0L,
     val reconnectAttempt: Int = 0,
@@ -98,6 +112,10 @@ data class RemoteUiState(
     val lanHostUrl: String? = null,
     val hasRelayPairing: Boolean = false,
     val hasLanPairing: Boolean = false,
+    /** 1.13.5 LAN approval: null = not probed, true = bound-device
+     *  E2E session ready, false = this phone is not bound on that
+     *  Mac (pair once via relay QR first). */
+    val lanApprovalReady: Boolean? = null,
 )
 
 class RemoteException(message: String) : Exception(message)
@@ -120,6 +138,11 @@ class RemoteController(
     private val updateState: ((PersistedAppState) -> PersistedAppState) -> Unit,
     private val onConfirmationsPending: (List<RemoteConfirmation>) -> Unit = {},
     private val onConfirmationsResolved: (List<String>) -> Unit = {},
+    /** 1.13.7: execute a verified Mac phone-logout command locally
+     *  (clear synced cookies + WebView session). Returns true when
+     *  done (including "not present locally") so the ack is sent. */
+    private val onLoginSyncLogout: suspend (macAccountId: String, alias: String) -> Boolean =
+        { _, _ -> false },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val httpClient = OkHttpClient.Builder()
@@ -148,6 +171,10 @@ class RemoteController(
                 },
                 hasRelayPairing = stored.remotePairing != null,
                 hasLanPairing = stored.remoteLanPairing != null,
+                approvalHistory = mergeApprovalHistory(
+                    emptyList(),
+                    stored.localApprovalHistory.map { it.toRemoteHistory() },
+                ),
             )
         },
     )
@@ -194,7 +221,17 @@ class RemoteController(
 
     // LAN direct session (memory only; token persisted Keystore-wrapped
     // in remoteLanPairing, separate from the relay binding).
-    private class LanSession(val hostUrl: String, val token: String)
+    private class LanSession(val hostUrl: String, val token: String) {
+        // 1.13.5 bound-device E2E session for approvals (null until
+        // the signed LAN handshake succeeds).
+        @Volatile var boundKeys: RemoteCrypto.SessionKeys? = null
+        @Volatile var boundHostDeviceId: String? = null
+        @Volatile var boundHostIdPub: String? = null
+        @Volatile var boundEstablishedAtMs: Long = 0L
+        val boundSendSeq = AtomicLong(0)
+        @Volatile var boundLastRecvSeq: Long = 0
+        @Volatile var boundHandshakeFailedAtMs: Long = 0L
+    }
     @Volatile private var lanSession: LanSession? = null
     @Volatile private var lanConnecting: Boolean = false
     private val lanClient = OkHttpClient.Builder()
@@ -206,6 +243,7 @@ class RemoteController(
     private val pendingRpc = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
+    private var backgroundGraceJob: Job? = null
     private var pollJob: Job? = null
     private var chatPollJob: Job? = null
     private var groupPollJob: Job? = null
@@ -226,6 +264,8 @@ class RemoteController(
      *  Transport preference decides LAN direct vs bound relay; the
      *  relay binding is never touched by LAN use and vice versa. */
     fun ensureConnected() {
+        backgroundGraceJob?.cancel()
+        backgroundGraceJob = null
         if (!isPaired) {
             if (mode != Mode.PAIRING) {
                 _state.update { it.copy(phase = RemotePhase.UNPAIRED) }
@@ -272,12 +312,26 @@ class RemoteController(
             return
         }
         if (mode == Mode.PAIRING) return // don't kill an in-flight pairing
-        userWantsConnection = false
-        disconnectSocket()
-        if (isPaired && !terminalError) {
-            _state.update { it.copy(phase = RemotePhase.CONNECTING, hostOnline = null) }
+        // 1.13.1: keep the socket for a 90s grace window after
+        // backgrounding (keep-alive off). Switching to another app and
+        // back — or tapping an approval notification — used to tear the
+        // session down every time, which read as "一直在重连" and could
+        // drop a decide RPC mid-flight. After the grace window the
+        // socket drops as before; keep-alive still means indefinite.
+        if (backgroundGraceJob?.isActive == true) return
+        backgroundGraceJob = scope.launch {
+            delay(90_000)
+            backgroundGraceJob = null
+            if (readState().remoteKeepAlive) return@launch
+            userWantsConnection = false
+            disconnectSocket()
+            if (isPaired && !terminalError) {
+                _state.update {
+                    it.copy(phase = RemotePhase.CONNECTING, hostOnline = null)
+                }
+            }
+            updateForegroundService()
         }
-        updateForegroundService()
     }
 
     fun startPairing(payload: PairPayload) {
@@ -449,6 +503,7 @@ class RemoteController(
             _state.update {
                 it.copy(
                     phase = RemotePhase.CONNECTED, hostOnline = true,
+                    lastConnectedAtMs = now,
                     errorMessage = null, transport = "lan",
                     lanHostUrl = hostUrl,
                     hasLanPairing = true,
@@ -477,6 +532,7 @@ class RemoteController(
                     startGroupPolling()
                 }
                 flushQueue()
+                checkLoginSyncCommands()
                 startStatusPolling()
             }
         } catch (e: Exception) {
@@ -685,12 +741,18 @@ class RemoteController(
         runCatching { ws?.close(1000, "client closing") }
     }
 
-    private fun scheduleReconnect(reason: String) {
+    private fun scheduleReconnect(reason: String, minDelaySec: Long = 0L) {
         if (mode != Mode.BOUND || !userWantsConnection || terminalError) return
         if (reconnectJob?.isActive == true) return
         reconnectAttempt += 1
-        val baseSec = minOf(30L, 1L shl minOf(reconnectAttempt - 1, 5))
-        val jitterMs = (0..500).random().toLong()
+        // Exponential backoff 1/2/4/8/16/30s cap + jitter; a same-device
+        // replacement (4001, e.g. a second app instance) starts slower
+        // so two instances cannot kick each other in a tight loop.
+        val baseSec = maxOf(
+            minDelaySec,
+            minOf(30L, 1L shl minOf(reconnectAttempt - 1, 5)),
+        )
+        val jitterMs = (0..1000).random().toLong()
         _state.update {
             it.copy(
                 phase = RemotePhase.RECONNECTING,
@@ -728,8 +790,11 @@ class RemoteController(
                 val ws = webSocket ?: break
                 if (!socketOpen) continue
                 runCatching { ws.send("""{"type":"ping"}""") }
-                // Watchdog: no frame (pong/presence/data) for 34s = dead link.
-                if (System.currentTimeMillis() - lastFrameAtMs > 34_000) {
+                // Watchdog: no frame (pong/presence/data) for 50s = dead
+                // link. 34s was tight enough that a mobile network
+                // handover / brief stall killed a healthy session and
+                // forced a visible reconnect; ping stays every 15s.
+                if (System.currentTimeMillis() - lastFrameAtMs > 50_000) {
                     handleSocketDead("连接超时无响应")
                     break
                 }
@@ -828,7 +893,10 @@ class RemoteController(
         when {
             terminalError || !userWantsConnection || mode == Mode.NONE -> Unit
             code == 4003 -> failTerminal("已被 Mac 撤销绑定。如需继续使用，请删除配对后重新配对")
-            code == 4001 -> scheduleReconnect("连接被同一设备的新连接替换")
+            code == 4001 -> scheduleReconnect(
+                "连接被同一设备的新连接替换（如另一个 MuseMux 实例在运行）",
+                minDelaySec = 5L,
+            )
             code == 4008 && mode == Mode.PAIRING ->
                 failTerminal("配对超时（180 秒），请在 Mac 上重新生成二维码")
             mode == Mode.PAIRING ->
@@ -1158,6 +1226,7 @@ class RemoteController(
                 phase = RemotePhase.CONNECTED, hostOnline = true,
                 sas = null, errorMessage = null, statusMessage = null,
                 reconnectAttempt = 0, transport = "relay", lanHostUrl = null,
+                lastConnectedAtMs = now,
                 hasRelayPairing = hasRelayPairing,
                 hasLanPairing = hasLanPairing,
             )
@@ -1178,6 +1247,8 @@ class RemoteController(
                 startGroupPolling()
             }
             flushQueue()
+            // Queued phone-logout commands execute before state sync.
+            checkLoginSyncCommands()
             startStatusPolling()
         }
     }
@@ -1253,21 +1324,8 @@ class RemoteController(
         }
     }
 
-    private fun rpcErrorMessage(error: String?): String {
-        if (error.isNullOrBlank()) return "Mac 返回了未知错误"
-        val code = error.substringBefore(':').trim()
-        val detail = error.substringAfter(':', "").trim()
-        val base = when (code) {
-            "method_not_allowed" -> "该操作不允许远程执行"
-            "invalid_params" -> "参数不合法"
-            "not_found" -> "目标不存在（可能已被删除）"
-            "rate_limited" -> "请求过于频繁，请稍后再试"
-            "host_busy" -> "Mac 正忙，请稍后再试"
-            "internal" -> "Mac 内部错误"
-            else -> code
-        }
-        return if (detail.isNotEmpty()) "$base：$detail" else base
-    }
+    private fun rpcErrorMessage(error: String?): String =
+        remoteRpcErrorMessage(error)
 
     private fun onPairAccepted(inner: JsonObject) {
         if (mode != Mode.PAIRING) return
@@ -1323,6 +1381,7 @@ class RemoteController(
                     scope.launch { pollRunningDispatches() }
                 }
             }
+            "login-sync.logout" -> scope.launch { checkLoginSyncCommands() }
             "confirmation.pending", "confirmation.decided" -> scope.launch {
                 refreshConfirmations()
                 pollRunningDispatches()
@@ -1349,6 +1408,22 @@ class RemoteController(
         if (mode == Mode.LAN) {
             val lan = lanSession
                 ?: throw RemoteException("局域网尚未连通，请在远程设置里重试或重新扫码")
+            // 1.13.5: confirmation detail + decisions never travel
+            // the plaintext LAN channel when this phone is a bound
+            // device — they go inside the E2E session. An unbound
+            // phone may still list cards (token-authenticated, as
+            // before) but decideConfirmation is refused locally with
+            // the bind-first guidance and never sent in the clear.
+            if (method == "relay.confirmations" ||
+                method == "relay.decideConfirmation" ||
+                method == "relay.loginSyncPull" ||
+                method == "relay.loginSyncCommands" ||
+                method == "relay.loginSyncAck" ||
+                // 1.13.9: attachment bytes never travel plaintext LAN.
+                method.startsWith("relay.attachment")
+            ) {
+                return rpcLanBound(lan, method, params)
+            }
             return rpcLan(lan, method, params)
         }
         val current = session ?: throw RemoteException("尚未与 Mac 建立连接")
@@ -1398,10 +1473,26 @@ class RemoteController(
     }
 
     /**
+     * Bound-device E2E RPC: relay frames are already E2E; on LAN this
+     * forces the bound E2E session and never falls back to plaintext.
+     * Used for attachment upload and for final sends carrying
+     * attachment references.
+     */
+    private suspend fun rpcBoundE2ee(method: String, params: JsonObject): JsonObject {
+        if (mode == Mode.LAN) {
+            val lan = lanSession
+                ?: throw RemoteException("局域网尚未连通，请在远程设置里重试或重新扫码")
+            return rpcLanBound(lan, method, params)
+        }
+        return rpc(method, params)
+    }
+
+    /**
      * LAN direct RPC: POST {host}/api/rpc {method, params} with the
      * Mac LAN bearer token — the same endpoint/method set the mobile
-     * PWA uses (caller .lan on the Mac; confirmation decisions stay
-     * bound-device-only there). Host was validated private/.local at
+     * PWA uses (caller .lan on the Mac). Confirmation detail and
+     * decisions do not use this plaintext path when bound (see
+     * rpcLanBound). Host was validated private/.local at
      * scan time, so the token never goes to a public http address.
      */
     private suspend fun rpcLan(
@@ -1442,10 +1533,451 @@ class RemoteController(
         throw RemoteException(rpcErrorMessage(obj.str("error")))
     }
 
+
+    /**
+     * 1.13.5 LAN bound-device handshake: same signed hs.hello as the
+     * relay (channel id "lan"), over the token-authenticated LAN
+     * HTTP endpoint. The Mac only welcomes registered bound devices;
+     * the welcome is verified against the pinned host identity when
+     * a relay pairing exists. On success the session keys encrypt
+     * confirmation detail + decisions (P-256 ECDH + AES-256-GCM).
+     * Returns false when this phone is not bound on that Mac.
+     */
+    private suspend fun ensureLanBoundSession(lan: LanSession): Boolean {
+        val established = lan.boundEstablishedAtMs
+        if (lan.boundKeys != null &&
+            System.currentTimeMillis() - established < 3_500_000 &&
+            lan.boundSendSeq.get() < 9_000
+        ) {
+            return true
+        }
+        // Negative cache: an unbound phone re-probes at most every
+        // 60s instead of handshaking on every 15s poll.
+        if (lan.boundKeys == null && lan.boundHandshakeFailedAtMs > 0 &&
+            System.currentTimeMillis() - lan.boundHandshakeFailedAtMs < 60_000
+        ) {
+            return false
+        }
+        val identity = RemoteIdentity.identity()
+        val ephKeyPair = RemoteCrypto.generateEphemeralKeyPair()
+        val ephPub = RemoteCrypto.b64UrlEncode(
+            RemoteCrypto.ephPubX963(ephKeyPair.public),
+        )
+        val nonceC = RemoteCrypto.b64UrlEncode(RemoteCrypto.randomBytes(16))
+        val ts = System.currentTimeMillis()
+        val signText = RemoteCrypto.helloSignText(
+            "lan", identity.deviceId, identity.idPub, ephPub, nonceC, ts,
+        )
+        val sig = RemoteCrypto.b64UrlEncode(
+            RemoteCrypto.sign(identity.privateKey, signText),
+        )
+        val data = try {
+            rpcLan(
+                lan,
+                "relay.lanHandshake",
+                buildJsonObject {
+                    put("deviceId", identity.deviceId)
+                    put("idPub", identity.idPub)
+                    put("ephPub", ephPub)
+                    put("nonceC", nonceC)
+                    put("ts", ts)
+                    put("sig", sig)
+                    put("deviceName", RemoteIdentity.deviceName())
+                    put("platform", "android")
+                },
+            )
+        } catch (e: Exception) {
+            lan.boundKeys = null
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            val msg = e.message ?: ""
+            _state.update {
+                it.copy(
+                    lanApprovalReady = if (
+                        msg.contains("尚未与这台 Mac 绑定") ||
+                        msg.contains("device_revoked") ||
+                        msg.contains("未绑定")
+                    ) {
+                        false
+                    } else {
+                        it.lanApprovalReady
+                    },
+                )
+            }
+            return false
+        }
+        val hostDeviceId = data.str("hostDeviceId")
+        val hostIdPub = data.str("hostIdPub")
+        val ephPubH = data.str("ephPub")
+        val nonceH = data.str("nonceH")
+        val welcomeTs = data.long("ts")
+        val welcomeSig = data.str("sig")
+        if (hostDeviceId == null || hostIdPub == null || ephPubH == null ||
+            nonceH == null || welcomeTs == null || welcomeSig == null
+        ) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        if (kotlin.math.abs(System.currentTimeMillis() - welcomeTs) > 90_000) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        // Pin check when a relay pairing exists for this Mac.
+        val pairing = readState().remotePairing
+        if (pairing != null &&
+            (hostDeviceId != pairing.hostDeviceId ||
+                hostIdPub != pairing.hostIdPub)
+        ) {
+            lan.boundKeys = null
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            _state.update { it.copy(lanApprovalReady = false) }
+            throw RemoteException(
+                "局域网对端身份与已绑定 Mac 不一致，已中止审批握手（可能连到了另一台 Mac）",
+            )
+        }
+        val hostPublicKey = try {
+            RemoteCrypto.publicKeyFromSpki(RemoteCrypto.b64UrlDecode(hostIdPub))
+        } catch (_: Exception) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        if (RemoteCrypto.deviceIdFor(RemoteCrypto.b64UrlDecode(hostIdPub)) !=
+            hostDeviceId
+        ) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        val welcomeSignText = RemoteCrypto.welcomeSignText(
+            "lan", hostDeviceId, hostIdPub, ephPubH, nonceH, welcomeTs,
+        )
+        val sigBytes = try {
+            RemoteCrypto.b64UrlDecode(welcomeSig)
+        } catch (_: Exception) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        if (!RemoteCrypto.verify(hostPublicKey, welcomeSignText, sigBytes)) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        val shared = try {
+            RemoteCrypto.ecdhShared(
+                ephKeyPair.private,
+                RemoteCrypto.ephPubFromX963(RemoteCrypto.b64UrlDecode(ephPubH)),
+            )
+        } catch (_: Exception) {
+            lan.boundHandshakeFailedAtMs = System.currentTimeMillis()
+            return false
+        }
+        val transcript = RemoteCrypto.transcript(
+            roomId = "lan",
+            deviceId = identity.deviceId,
+            hostDeviceId = hostDeviceId,
+            idPub = identity.idPub,
+            hostIdPub = hostIdPub,
+            ephPubC = ephPub,
+            ephPubH = ephPubH,
+            nonceC = nonceC,
+            nonceH = nonceH,
+        )
+        lan.boundKeys = RemoteCrypto.deriveSessionKeys(shared, transcript)
+        lan.boundHostDeviceId = hostDeviceId
+        lan.boundHostIdPub = hostIdPub
+        lan.boundEstablishedAtMs = System.currentTimeMillis()
+        lan.boundSendSeq.set(0)
+        lan.boundLastRecvSeq = 0
+        lan.boundHandshakeFailedAtMs = 0
+        _state.update { it.copy(lanApprovalReady = true) }
+        return true
+    }
+
+    /**
+     * Approval RPC inside the LAN E2E session. Decisions are only
+     * ever sent this way; the card list falls back to the plaintext
+     * token channel only when this phone is not bound (visibility
+     * without approval power, as before 1.13.5).
+     */
+    private suspend fun rpcLanBound(
+        lan: LanSession,
+        method: String,
+        params: JsonObject,
+    ): JsonObject {
+        if (!ensureLanBoundSession(lan)) {
+            if (method == "relay.confirmations") {
+                return rpcLan(lan, method, params)
+            }
+            throw RemoteException(
+                if (method.startsWith("relay.attachment")) {
+                    "附件发送需要已绑定设备加密通道：请先在 Mac「手机互联」点「添加设备」，" +
+                        "用手机扫公网中继配对码完成一次绑定；绑定后局域网直连或公网中继均可" +
+                        "端到端加密发送附件（不会走明文通道）"
+                } else if (method.startsWith("relay.loginSync")) {
+                    "登录态同步需要已绑定设备：请先在 Mac「手机互联」点「添加设备」，" +
+                        "用手机扫公网中继配对码完成一次绑定；绑定后在同一局域网内接收" +
+                        "（端到端加密、设备密钥签名，公网中继不传 Cookie）"
+                } else {
+                    "局域网审批需要已绑定设备：请先在 Mac「手机互联」点「添加设备」，" +
+                        "用手机扫公网中继配对码完成一次绑定；绑定后局域网直连即可审批" +
+                        "（详情与决定端到端加密、设备密钥签名）。确认卡不会自动批准"
+                },
+            )
+        }
+        // One transparent re-handshake if the Mac session expired.
+        try {
+            return rpcLanE2ee(lan, method, params)
+        } catch (e: RemoteException) {
+            val msg = e.message ?: ""
+            if (!msg.contains("lan_session_expired") &&
+                !msg.contains("会话已过期") &&
+                !msg.contains("会话不存在")
+            ) {
+                throw e
+            }
+            lan.boundKeys = null
+            lan.boundHandshakeFailedAtMs = 0
+            if (!ensureLanBoundSession(lan)) throw e
+            return rpcLanE2ee(lan, method, params)
+        }
+    }
+
+    private suspend fun rpcLanE2ee(
+        lan: LanSession,
+        method: String,
+        params: JsonObject,
+    ): JsonObject {
+        val keys = lan.boundKeys
+            ?: throw RemoteException("lan_session_expired: 局域网审批会话不存在")
+        val hostDeviceId = lan.boundHostDeviceId
+            ?: throw RemoteException("lan_session_expired: 局域网审批会话不存在")
+        val identity = RemoteIdentity.identity()
+        val seq = lan.boundSendSeq.incrementAndGet()
+        val id = "m_" + UUID.randomUUID().toString().replace("-", "").take(20)
+        val inner = buildJsonObject {
+            put("id", id)
+            put("method", method)
+            put("params", params)
+            put("ts", System.currentTimeMillis())
+            put("dir", "c2h")
+            put("roomId", "lan")
+            put("seq", seq)
+        }
+        val ct = RemoteCrypto.encryptFrame(
+            keys.c2h, seq,
+            RemoteCrypto.frameAad("lan", identity.deviceId, hostDeviceId, id),
+            inner.toString().toByteArray(Charsets.UTF_8),
+        )
+        val frame = buildJsonObject {
+            put("v", 2)
+            put("type", "e2ee2")
+            put("id", id)
+            put("from", identity.deviceId)
+            put("to", hostDeviceId)
+            put("iv", RemoteCrypto.b64Encode(RemoteCrypto.frameIv(seq)))
+            put("ct", RemoteCrypto.b64Encode(ct))
+        }.toString()
+        val (code, text) = try {
+            withContext(Dispatchers.IO) {
+                lanClient.newCall(
+                    Request.Builder()
+                        .url("${lan.hostUrl}/api/rpc")
+                        .header("Authorization", "Bearer ${lan.token}")
+                        .post(frame.toRequestBody("application/json".toMediaType()))
+                        .build(),
+                ).execute().use { resp -> resp.code to (resp.body?.string() ?: "") }
+            }
+        } catch (e: Exception) {
+            throw RemoteException(lanUnreachableMessage(lan.hostUrl, e))
+        }
+        if (code == 401) {
+            throw RemoteException(
+                "局域网配对令牌已失效（Mac 可能重置了配对），请重新扫 Mac「局域网直连」二维码",
+            )
+        }
+        val obj = try {
+            MuseJson.parseToJsonElement(text).jsonObject
+        } catch (_: Exception) {
+            throw RemoteException("Mac 局域网服务返回了无法解析的响应（HTTP $code）")
+        }
+        if (obj.str("type") != "e2ee2") {
+            // Plaintext session-level error (no approval data in it).
+            throw RemoteException(rpcErrorMessage(obj.str("error")))
+        }
+        val from = obj.str("from")
+        val to = obj.str("to")
+        val frameId = obj.str("id")
+        val ivB64 = obj.str("iv")
+        val ctB64 = obj.str("ct")
+        if (from != hostDeviceId || to != identity.deviceId ||
+            frameId == null || ivB64 == null || ctB64 == null
+        ) {
+            throw RemoteException("Mac 局域网审批响应帧不合法，已拒绝")
+        }
+        val iv = try {
+            RemoteCrypto.b64Decode(ivB64)
+        } catch (_: Exception) {
+            throw RemoteException("Mac 局域网审批响应帧不合法，已拒绝")
+        }
+        val recvSeq = RemoteCrypto.seqFromIv(iv)
+        if (recvSeq <= lan.boundLastRecvSeq) {
+            throw RemoteException("replay_detected: Mac 响应帧序号重放，已拒绝")
+        }
+        val plain = try {
+            RemoteCrypto.decryptFrame(
+                keys.h2c, iv,
+                RemoteCrypto.frameAad("lan", from, to, frameId),
+                RemoteCrypto.b64Decode(ctB64),
+            )
+        } catch (_: Exception) {
+            throw RemoteException("Mac 局域网审批响应解密校验失败，已拒绝")
+        }
+        lan.boundLastRecvSeq = recvSeq
+        val respInner = try {
+            MuseJson.parseToJsonElement(
+                String(plain, Charsets.UTF_8),
+            ).jsonObject
+        } catch (_: Exception) {
+            throw RemoteException("Mac 局域网审批响应无法解析")
+        }
+        if (respInner.str("id") != frameId ||
+            respInner.str("dir") != "h2c" ||
+            respInner.str("roomId") != "lan"
+        ) {
+            throw RemoteException("Mac 局域网审批响应校验失败，已拒绝")
+        }
+        if (respInner.bool("ok") == true) {
+            return respInner.obj("data") ?: JsonObject(emptyMap())
+        }
+        throw RemoteException(rpcErrorMessage(respInner.str("error")))
+    }
+
     private fun failAllPending(message: String) {
         val pending = pendingRpc.values.toList()
         pendingRpc.clear()
         pending.forEach { it.completeExceptionally(RemoteException(message)) }
+    }
+
+    // ---- 1.13.7 login-state sync + phone logout --------------------------
+    //
+    // Pull: LAN E2E only, signed fresh nonce, Mac must have a one-time
+    // offer from the user ticking accounts + confirming there. The
+    // relay path refuses locally and the Mac refuses it too, so
+    // cookies never travel the public relay.
+    // Logout: Mac-queued host-signed commands (no cookie), pulled on
+    // connect / poll / push event over relay or LAN, executed by
+    // MainActivity (clear synced cookies + WebView session), then
+    // acked with a device signature.
+
+    suspend fun pullLoginSync(): JsonObject {
+        if (mode != Mode.LAN) {
+            // Try to come up on LAN if we have a stored pairing.
+            if (hasLanPairing) {
+                switchToLan()
+                var waited = 0
+                while (lanSession == null && waited < 10_000) {
+                    delay(250)
+                    waited += 250
+                }
+            }
+        }
+        val lan = lanSession ?: throw RemoteException(
+            "登录态同步仅限局域网：请让手机与 Mac 同一 Wi-Fi（或 Tailscale），" +
+                "在远程设置切到「局域网直连」（未配对先扫 Mac 局域网二维码），再点接收。" +
+                "公网中继禁止传输 Cookie",
+        )
+        if (mode != Mode.LAN) {
+            throw RemoteException(
+                "登录态同步仅限局域网加密通道，请先切到局域网直连再接收",
+            )
+        }
+        val identity = RemoteIdentity.identity()
+        val nonce = RemoteCrypto.b64UrlEncode(RemoteCrypto.randomBytes(16))
+        val ts = System.currentTimeMillis()
+        val sig = RemoteCrypto.b64UrlEncode(
+            RemoteCrypto.sign(
+                identity.privateKey,
+                RemoteCrypto.loginSyncPullSignText(identity.deviceId, nonce, ts),
+            ),
+        )
+        return rpcLanBound(
+            lan, "relay.loginSyncPull",
+            buildJsonObject {
+                put("nonce", nonce)
+                put("ts", ts)
+                put("sig", sig)
+            },
+        )
+    }
+
+    /** Pull + execute + ack pending Mac phone-logout commands. */
+    suspend fun checkLoginSyncCommands() {
+        val data = try {
+            rpc("relay.loginSyncCommands", JsonObject(emptyMap()))
+        } catch (_: Exception) {
+            return // offline / old Mac: queued commands wait for next connect
+        }
+        val commands = (data["commands"] as? JsonArray) ?: return
+        if (commands.isEmpty()) return
+        val identity = try {
+            RemoteIdentity.identity()
+        } catch (_: Exception) {
+            return
+        }
+        // Verify against the pinned host key (relay pairing), or the
+        // host key from the verified LAN handshake when LAN-only.
+        val hostIdPub = readState().remotePairing?.hostIdPub
+            ?: lanSession?.boundHostIdPub
+            ?: return
+        val hostKey = try {
+            RemoteCrypto.publicKeyFromSpki(RemoteCrypto.b64UrlDecode(hostIdPub))
+        } catch (_: Exception) {
+            return
+        }
+        for (el in commands) {
+            val cmd = el as? JsonObject ?: continue
+            val commandId = cmd.str("commandId") ?: continue
+            val accountId = cmd.str("accountId") ?: continue
+            val alias = cmd.str("alias") ?: ""
+            val requestedAt = cmd.long("requestedAtMs") ?: continue
+            val sigB64 = cmd.str("sig") ?: continue
+            val sigBytes = try {
+                RemoteCrypto.b64UrlDecode(sigB64)
+            } catch (_: Exception) {
+                continue
+            }
+            val signText = RemoteCrypto.loginSyncLogoutSignText(
+                identity.deviceId, commandId, accountId, requestedAt,
+            )
+            if (!RemoteCrypto.verify(hostKey, signText, sigBytes)) {
+                continue // forged/foreign command: never execute, never ack
+            }
+            val executed = try {
+                onLoginSyncLogout(accountId, alias)
+            } catch (_: Exception) {
+                false
+            }
+            if (!executed) continue
+            val nonce = RemoteCrypto.b64UrlEncode(RemoteCrypto.randomBytes(16))
+            val ts = System.currentTimeMillis()
+            val ackSig = RemoteCrypto.b64UrlEncode(
+                RemoteCrypto.sign(
+                    identity.privateKey,
+                    RemoteCrypto.loginSyncLogoutAckSignText(
+                        identity.deviceId, commandId, accountId, nonce, ts,
+                    ),
+                ),
+            )
+            runCatching {
+                rpc(
+                    "relay.loginSyncAck",
+                    buildJsonObject {
+                        put("commandId", commandId)
+                        put("accountId", accountId)
+                        put("nonce", nonce)
+                        put("ts", ts)
+                        put("sig", ackSig)
+                    },
+                )
+            }
+        }
     }
 
     // ---- high-level operations -----------------------------------------------------
@@ -1536,6 +2068,8 @@ class RemoteController(
                     expired = obj.bool("expired") ?: false,
                     summary = obj.str("summary") ?: "",
                     displayHint = obj.str("displayHint"),
+                    canDecideRemotely = obj.bool("canDecideRemotely") ?: true,
+                    source = obj.str("source") ?: "",
                     options = (obj["options"] as? JsonArray)?.mapNotNull { optEl ->
                         val opt = optEl as? JsonObject ?: return@mapNotNull null
                         val decision = opt.str("decision") ?: return@mapNotNull null
@@ -1547,19 +2081,80 @@ class RemoteController(
                     } ?: emptyList(),
                 )
             } ?: emptyList()
-            val known = readState().notifiedConfirmationIds.toSet()
-            val currentIds = list.map { it.cardId }.toSet()
-            val newCards = list.filter { it.cardId !in known }
-            val resolvedIds = known.filter { it !in currentIds }
-            _state.update { it.copy(confirmations = list) }
-            if (newCards.isNotEmpty() || resolvedIds.isNotEmpty()) {
-                updateState { state ->
-                    state.copy(
-                        notifiedConfirmationIds =
-                            (state.notifiedConfirmationIds.filter { it in currentIds } +
-                                currentIds).distinct().takeLast(100),
-                    )
+            val macHistory = (data["history"] as? JsonArray)?.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                RemoteApprovalHistory(
+                    cardId = obj.str("cardId") ?: "",
+                    member = obj.str("member") ?: "",
+                    group = obj.str("group") ?: "",
+                    kind = obj.str("kind") ?: "group",
+                    decisionLabel = obj.str("decisionLabel") ?: "",
+                    atMs = obj.long("atMs") ?: 0L,
+                    result = obj.str("result") ?: "",
+                    summary = obj.str("summary") ?: "",
+                    source = obj.str("source") ?: "",
+                )
+            } ?: emptyList()
+            // 1.13.5 approval sync: reconcile by pending-set
+            // difference with the Mac as source of truth. Decided /
+            // expired / vanished cards leave 待审批 and enter
+            // 已审批/历史 (result, time, Mac/phone source); manually
+            // ignored cards stay out until a real Mac result
+            // overwrites the ignore entry. Runs identically on both
+            // transports (relay push/poll, LAN poll/refresh).
+            val stored = readState()
+            val localHistory = stored.localApprovalHistory
+                .map { it.toRemoteHistory() }
+            val reconciled = reconcileConfirmations(
+                macPending = list,
+                macHistory = macHistory,
+                localHistory = localHistory,
+                ignoredIds = stored.ignoredConfirmationIds.toSet(),
+                previousPending = _state.value.confirmations,
+                nowMs = System.currentTimeMillis(),
+            )
+            val visible = reconciled.visiblePending
+            val known = stored.notifiedConfirmationIds.toSet()
+            val currentIds = visible.map { it.cardId }.toSet()
+            val newCards = visible.filter { it.cardId !in known }
+            val resolvedIds = (known.filter { it !in currentIds } +
+                reconciled.resolvedCardIds).distinct()
+            _state.update {
+                it.copy(
+                    confirmations = visible,
+                    approvalHistory = reconciled.history,
+                    // Errors for cards that are gone are stale; errors
+                    // for still-pending cards survive refresh/reconnect.
+                    approvalErrors = it.approvalErrors
+                        .filterKeys { id -> id in currentIds },
+                )
+            }
+            // Persist synthesized local history (expired/vanished)
+            // and prune ignores the Mac has since really decided.
+            val mergedLocal = reconciled.history
+                .filter { entry ->
+                    entry.source == "manual" ||
+                        entry.result == "manual_ignored" ||
+                        (entry.result == "resolved" && entry.source == "mac") ||
+                        (entry.result == "expired" &&
+                            localHistory.any { it.cardId == entry.cardId })
                 }
+                .map { it.toLocalRecord() }
+            updateState { state ->
+                state.copy(
+                    notifiedConfirmationIds =
+                        (state.notifiedConfirmationIds.filter { it in currentIds } +
+                            currentIds).distinct().takeLast(100),
+                    ignoredConfirmationIds = state.ignoredConfirmationIds
+                        .filter { it !in reconciled.prunedIgnoredIds }
+                        .takeLast(100),
+                    localApprovalHistory = (
+                        state.localApprovalHistory.filter { rec ->
+                            rec.cardId !in reconciled.prunedIgnoredIds &&
+                                mergedLocal.none { it.cardId == rec.cardId }
+                        } + mergedLocal
+                    ).sortedByDescending { it.atMs }.take(50),
+                )
             }
             if (resolvedIds.isNotEmpty()) onConfirmationsResolved(resolvedIds)
             if (newCards.isNotEmpty()) onConfirmationsPending(newCards)
@@ -1582,47 +2177,352 @@ class RemoteController(
      * the registered device, checks its own opt-in switch and the
      * 60-minute remote window, audits the decision and resumes the
      * original task. Nothing here can auto-approve: this is only
-     * called from the user's second-confirmation dialog.
+     * called from the user's explicit one-tap decision on the
+     * approval page (no second-confirmation dialog since 1.13.4).
      */
     suspend fun decideConfirmation(
         card: RemoteConfirmation,
         option: RemoteConfirmationOption,
     ): String {
-        if (mode == Mode.LAN) {
-            throw RemoteException(
-                "局域网直连不能审批确认卡：请切回公网加密中继（已绑定设备）或在 Mac 上处理。" +
-                    "确认卡不会自动批准",
-            )
+        // 1.13.9: account-page DOM cards are display-only here; never
+        // send a decision for them (Mac rejects them too).
+        if (!remoteConfirmationCanDecide(card)) {
+            val message = accountPageApprovalBlockedMessage(card.member, false)
+            _state.update {
+                it.copy(
+                    approvalErrors = it.approvalErrors + (card.cardId to message),
+                )
+            }
+            throw RemoteException(message)
+        }
+        // 1.13.1: every blocked path throws a named, actionable reason.
+        // The old UI disabled the buttons and swallowed this result, so
+        // LAN mode / reconnecting / Mac switch off / RPC failure all
+        // looked like "点通过没反应" while the card stayed pending.
+        val ui = _state.value
+        val blocked = approvalBlockedReason(
+            transport = if (mode == Mode.LAN) "lan" else ui.transport,
+            connected = isConnected,
+            reconnectAttempt = ui.reconnectAttempt,
+            approvalAllowed = ui.hostInfo?.remoteApprovalAllowed,
+            expired = card.expired ||
+                (card.expiresAtMs > 0 &&
+                    System.currentTimeMillis() > card.expiresAtMs),
+            isEn = false,
+            lanApprovalReady = ui.lanApprovalReady,
+        )
+        if (blocked != null) {
+            _state.update {
+                it.copy(
+                    approvalErrors = it.approvalErrors + (card.cardId to blocked),
+                )
+            }
+            ensureConnected()
+            throw RemoteException(blocked)
         }
         require(card.options.any { it.decision == option.decision }) {
             "该决策不在确认卡选项中"
         }
-        val identity = RemoteIdentity.identity()
-        val clientRequestId = UUID.randomUUID().toString()
-        val ts = System.currentTimeMillis()
-        val signText = "musemux-remote/v2/decide\n${identity.deviceId}\n" +
-            "${card.cardId}\n${option.decision}\n$clientRequestId\n$ts"
-        val sig = RemoteCrypto.b64UrlEncode(
-            RemoteCrypto.sign(identity.privateKey, signText),
-        )
-        val data = rpc(
-            "relay.decideConfirmation",
-            buildJsonObject {
-                put("cardId", card.cardId)
-                put("decision", option.decision)
-                put("clientRequestId", clientRequestId)
-                put("ts", ts)
-                put("sig", sig)
-            },
-        )
-        refreshConfirmations()
-        pollRunningDispatches()
-        return if (data.bool("deduped") == true) {
-            "决定已受理（重复提交已去重）"
-        } else {
-            "已${option.label}，Mac 正在继续原任务"
+        if (card.cardId in ui.decidingCardIds) {
+            throw RemoteException("该确认卡正在提交决定，请稍候，不要重复点击")
+        }
+        _state.update {
+            it.copy(
+                decidingCardIds = it.decidingCardIds + card.cardId,
+                approvalErrors = it.approvalErrors - card.cardId,
+            )
+        }
+        try {
+            val identity = RemoteIdentity.identity()
+            val clientRequestId = UUID.randomUUID().toString()
+            val ts = System.currentTimeMillis()
+            // LAN decisions sign a domain-separated string binding a
+            // fresh nonce (Mac caches it: replay is rejected even
+            // inside the timestamp window); relay string unchanged.
+            val viaLan = mode == Mode.LAN
+            val nonce = if (viaLan) {
+                RemoteCrypto.b64UrlEncode(RemoteCrypto.randomBytes(16))
+            } else {
+                null
+            }
+            val signText = if (viaLan && nonce != null) {
+                "musemux-remote/v2/decide-lan\n${identity.deviceId}\n" +
+                    "${card.cardId}\n${option.decision}\n$clientRequestId\n$nonce\n$ts"
+            } else {
+                "musemux-remote/v2/decide\n${identity.deviceId}\n" +
+                    "${card.cardId}\n${option.decision}\n$clientRequestId\n$ts"
+            }
+            val sig = RemoteCrypto.b64UrlEncode(
+                RemoteCrypto.sign(identity.privateKey, signText),
+            )
+            val data = rpc(
+                "relay.decideConfirmation",
+                buildJsonObject {
+                    put("cardId", card.cardId)
+                    put("decision", option.decision)
+                    put("clientRequestId", clientRequestId)
+                    put("ts", ts)
+                    put("sig", sig)
+                    if (nonce != null) put("nonce", nonce)
+                },
+            )
+            // Accepted by the Mac: remove from the pending list right
+            // away (do not wait for the next poll/event), and show it
+            // in history. A follow-up refresh reconciles the audit.
+            _state.update {
+                it.copy(
+                    confirmations = it.confirmations
+                        .filterNot { c -> c.cardId == card.cardId },
+                    approvalErrors = it.approvalErrors - card.cardId,
+                    approvalHistory = mergeApprovalHistory(
+                        listOf(
+                            RemoteApprovalHistory(
+                                cardId = card.cardId,
+                                member = card.member,
+                                group = card.group,
+                                kind = card.kind,
+                                decisionLabel = option.label,
+                                atMs = System.currentTimeMillis(),
+                                result = "accepted",
+                                summary = card.summary,
+                                source = if (mode == Mode.LAN) {
+                                    "phone-lan"
+                                } else {
+                                    "phone-relay"
+                                },
+                            ),
+                        ),
+                        it.approvalHistory,
+                    ),
+                )
+            }
+            scope.launch {
+                refreshConfirmations()
+                pollRunningDispatches()
+            }
+            return if (data.bool("deduped") == true) {
+                "决定已受理（重复提交已去重），已从待审批移除"
+            } else {
+                "已${option.label}，Mac 已受理并正在继续原任务"
+            }
+        } catch (e: Exception) {
+            val message = e.message?.takeIf { it.isNotBlank() }
+                ?: "提交决定失败，请重试"
+            _state.update {
+                it.copy(
+                    approvalErrors = it.approvalErrors +
+                        (card.cardId to message),
+                )
+            }
+            // Reconcile in case the Mac accepted but the reply was lost
+            // (socket drop): the card then disappears via refresh, and
+            // the audit history shows the decision. Never auto-retries
+            // the decision itself.
+            scope.launch { refreshConfirmations() }
+            throw if (e is RemoteException) e else RemoteException(message)
+        } finally {
+            _state.update {
+                it.copy(decidingCardIds = it.decidingCardIds - card.cardId)
+            }
         }
     }
+
+
+    /**
+     * 1.13.5 manual ignore （忽略）: one tap removes the card from
+     * 待审批 on this phone and files it in history as 手动忽略.
+     * Nothing is sent to the Mac — the task state there is
+     * unchanged (never an approval, never a rejection). For expired
+     * cards or stale cards whose sync has not arrived yet. If the
+     * Mac later syncs a real result for the same cardId, that result
+     * overwrites this entry (see reconcileConfirmations).
+     */
+    fun ignoreConfirmation(card: RemoteConfirmation): String {
+        val entry = RemoteApprovalHistory(
+            cardId = card.cardId,
+            member = card.member,
+            group = card.group,
+            kind = card.kind,
+            decisionLabel = "手动忽略",
+            atMs = System.currentTimeMillis(),
+            result = "manual_ignored",
+            summary = card.summary,
+            source = "manual",
+        )
+        updateState { state ->
+            state.copy(
+                ignoredConfirmationIds =
+                    (state.ignoredConfirmationIds + card.cardId)
+                        .distinct().takeLast(100),
+                localApprovalHistory = (
+                    state.localApprovalHistory
+                        .filter { it.cardId != card.cardId } +
+                        entry.toLocalRecord()
+                    ).sortedByDescending { it.atMs }.take(50),
+                notifiedConfirmationIds = state.notifiedConfirmationIds
+                    .filter { it != card.cardId },
+            )
+        }
+        _state.update {
+            it.copy(
+                confirmations = it.confirmations
+                    .filterNot { c -> c.cardId == card.cardId },
+                approvalErrors = it.approvalErrors - card.cardId,
+                approvalHistory = mergeApprovalHistory(
+                    listOf(entry), it.approvalHistory,
+                ),
+            )
+        }
+        onConfirmationsResolved(listOf(card.cardId))
+        return "已忽略此卡（仅本机移除，未向 Mac 发送决定，任务状态不变；" +
+            "Mac 同步到真实结果后会覆盖此记录）"
+    }
+
+    // ---- 1.13.9 remote attachments -------------------------------------
+    //
+    // Chunked upload over the bound E2E channel (relay frames, or the
+    // LAN bound session — never plaintext LAN). Upload ids and the
+    // composer's clientRequestId are stable across retries: begin is
+    // idempotent and reports already-received chunks (resume), chunk
+    // re-sends dedupe by hash on the Mac, finish is idempotent, and
+    // the final send dedupes by clientRequestId. A failed attempt
+    // therefore never double-sends the message or its attachments.
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /**
+     * Upload every draft (resuming where the Mac already has chunks),
+     * reporting aggregate progress. Throws with the Mac's explicit
+     * reason on rejection; the caller keeps the draft for retry.
+     */
+    suspend fun uploadAttachments(
+        drafts: List<RemoteAttachmentDraft>,
+        onProgress: (RemoteAttachmentProgress) -> Unit = {},
+    ) {
+        require(drafts.size <= RemoteAttachmentLimits.MAX_COUNT) {
+            "单条消息最多附带 ${RemoteAttachmentLimits.MAX_COUNT} 个附件"
+        }
+        val totalBytes = drafts.sumOf { it.sizeBytes }
+        require(totalBytes <= RemoteAttachmentLimits.MAX_TOTAL_BYTES) {
+            "附件总大小超过 16MB 上限，请减少数量或压缩大图"
+        }
+        if (!isConnected) throw RemoteException("电脑离线，附件未上传（草稿已保留）")
+        var sentBefore = 0L
+        drafts.forEachIndexed { fileIndex, draft ->
+            fun report(sentInFile: Long) {
+                onProgress(
+                    RemoteAttachmentProgress(
+                        fileIndex = fileIndex,
+                        fileCount = drafts.size,
+                        fileName = draft.name,
+                        sentBytes = sentBefore + sentInFile,
+                        totalBytes = totalBytes,
+                    ),
+                )
+            }
+            report(0)
+            val begin = rpcBoundE2ee(
+                "relay.attachmentBegin",
+                buildJsonObject {
+                    put("uploadId", draft.uploadId)
+                    put("name", draft.name)
+                    put("mimeType", draft.mimeType)
+                    put("sizeBytes", draft.sizeBytes)
+                    put("sha256", draft.sha256)
+                },
+            )
+            if (begin.str("state") != "ready") {
+                val received = (begin["receivedChunks"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+                    ?.toSet() ?: emptySet()
+                val file = File(draft.localPath)
+                if (!file.exists()) {
+                    throw RemoteException("附件草稿已失效，请移除后重新选择：${draft.name}")
+                }
+                val chunkCount = remoteAttachmentChunkCount(draft.sizeBytes)
+                var sentInFile = received.sumOf { idx ->
+                    val start = idx.toLong() * RemoteAttachmentLimits.CHUNK_BYTES
+                    minOf(
+                        RemoteAttachmentLimits.CHUNK_BYTES.toLong(),
+                        draft.sizeBytes - start,
+                    )
+                }
+                report(sentInFile)
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(RemoteAttachmentLimits.CHUNK_BYTES)
+                    for (index in 0 until chunkCount) {
+                        val expected = minOf(
+                            RemoteAttachmentLimits.CHUNK_BYTES.toLong(),
+                            draft.sizeBytes -
+                                index.toLong() * RemoteAttachmentLimits.CHUNK_BYTES,
+                        ).toInt()
+                        var read = 0
+                        while (read < expected) {
+                            val n = input.read(buffer, read, expected - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                        require(read == expected) { "附件草稿读取不完整：${draft.name}" }
+                        if (index in received) continue
+                        val chunk = buffer.copyOf(expected)
+                        val params = buildJsonObject {
+                            put("uploadId", draft.uploadId)
+                            put("index", index)
+                            put("dataBase64", Base64.encodeToString(chunk, Base64.NO_WRAP))
+                            put("chunkSha256", sha256Hex(chunk))
+                        }
+                        var lastError: Exception? = null
+                        var delivered = false
+                        for (attempt in 0 until 3) {
+                            try {
+                                rpcBoundE2ee("relay.attachmentChunk", params)
+                                delivered = true
+                                break
+                            } catch (e: Exception) {
+                                lastError = e
+                                val msg = e.message ?: ""
+                                // Definite rejections do not heal by retry.
+                                if (msg.contains("invalid_params") ||
+                                    msg.contains("chunk_conflict") ||
+                                    msg.contains("attachment_bound_only")
+                                ) {
+                                    throw e
+                                }
+                                if (attempt < 2) delay(600L * (attempt + 1))
+                            }
+                        }
+                        if (!delivered) {
+                            throw lastError
+                                ?: RemoteException("附件分片上传失败，请重试")
+                        }
+                        sentInFile += expected
+                        report(sentInFile)
+                    }
+                }
+                rpcBoundE2ee(
+                    "relay.attachmentFinish",
+                    buildJsonObject { put("uploadId", draft.uploadId) },
+                )
+            }
+            sentBefore += draft.sizeBytes
+            report(draft.sizeBytes)
+        }
+    }
+
+    /** Best-effort abort (draft removed before sending). */
+    suspend fun abortAttachmentUpload(uploadId: String) {
+        runCatching {
+            rpcBoundE2ee(
+                "relay.attachmentAbort",
+                buildJsonObject { put("uploadId", uploadId) },
+            )
+        }
+    }
+
+    private fun attachmentIdsJson(drafts: List<RemoteAttachmentDraft>): JsonArray =
+        JsonArray(drafts.map { JsonPrimitive(it.uploadId) })
 
     /**
      * Dispatch a task. When offline (or the send fails because the host
@@ -1631,21 +2531,38 @@ class RemoteController(
      * never double-dispatched (Mac dedupes by deviceId+clientRequestId).
      * Returns a user-facing result line.
      */
-    suspend fun dispatch(text: String, group: String?, member: String?): String {
+    suspend fun dispatch(
+        text: String,
+        group: String?,
+        member: String?,
+        attachments: List<RemoteAttachmentDraft> = emptyList(),
+        clientRequestId: String = UUID.randomUUID().toString(),
+        onProgress: (RemoteAttachmentProgress) -> Unit = {},
+    ): String {
         val trimmed = text.trim()
-        require(trimmed.isNotEmpty()) { "任务内容不能为空" }
+        require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "任务内容不能为空" }
         require(trimmed.length <= 8_000) { "任务内容超过 8000 字上限" }
-        val clientRequestId = UUID.randomUUID().toString()
+        if (attachments.isNotEmpty() && !isConnected) {
+            throw RemoteException(
+                "电脑离线：带附件的任务不能排队（附件不落离线队列），" +
+                    "草稿已保留，上线后点重试发送",
+            )
+        }
+        if (attachments.isNotEmpty()) {
+            uploadAttachments(attachments, onProgress)
+        }
         if (!isConnected) {
             enqueue(clientRequestId, trimmed, group, member)
             ensureConnected()
             return "电脑当前离线，任务已排队，上线后自动发送"
         }
         return try {
-            val record = sendDispatch(clientRequestId, trimmed, group, member)
+            val record = sendDispatch(clientRequestId, trimmed, group, member, attachments)
             "已派活到「${record.group.ifEmpty { record.member }}」，状态：${statusLabel(record.status)}"
         } catch (e: RemoteException) {
-            if (e.message?.contains("离线") == true || e.message?.contains("断开") == true) {
+            if (attachments.isEmpty() &&
+                (e.message?.contains("离线") == true || e.message?.contains("断开") == true)
+            ) {
                 enqueue(clientRequestId, trimmed, group, member)
                 "发送时连接中断，任务已排队，重连后自动发送"
             } else {
@@ -1681,14 +2598,22 @@ class RemoteController(
 
     private suspend fun sendDispatch(
         clientRequestId: String, text: String, group: String?, member: String?,
+        attachments: List<RemoteAttachmentDraft> = emptyList(),
     ): RemoteDispatchRecord {
         val params = buildJsonObject {
             put("text", text)
             if (!group.isNullOrBlank()) put("group", group)
             if (!member.isNullOrBlank()) put("member", member)
             put("clientRequestId", clientRequestId)
+            if (attachments.isNotEmpty()) {
+                put("attachmentUploadIds", attachmentIdsJson(attachments))
+            }
         }
-        val data = rpc("relay.dispatch", params)
+        val data = if (attachments.isNotEmpty()) {
+            rpcBoundE2ee("relay.dispatch", params)
+        } else {
+            rpc("relay.dispatch", params)
+        }
         val now = System.currentTimeMillis()
         val record = RemoteDispatchRecord(
             dispatchId = data.str("dispatchId") ?: clientRequestId,
@@ -1837,25 +2762,30 @@ class RemoteController(
     suspend fun createGroup(name: String, members: List<String>): String {
         val trimmed = name.trim()
         require(trimmed.isNotEmpty() && trimmed.length <= 32) { "群名须为 1–32 字" }
+        // Batch A: members are picked explicitly on the phone. An empty
+        // list used to mean "Mac defaults to all accounts", which is
+        // exactly the 无法选择群成员 complaint — never send empty.
+        val picked = normalizePickedGroupMembers(members)
+        require(picked.isNotEmpty()) { "至少选择 1 位群成员" }
         val data = rpc(
             "relay.dispatchCreateGroup",
             buildJsonObject {
                 put("name", trimmed)
-                if (members.isNotEmpty()) {
-                    put(
-                        "members",
-                        kotlinx.serialization.json.JsonArray(
-                            members.map { JsonPrimitive(it) },
-                        ),
-                    )
-                }
+                put(
+                    "members",
+                    kotlinx.serialization.json.JsonArray(
+                        picked.map { JsonPrimitive(it) },
+                    ),
+                )
             },
         )
         refreshAll()
+        // Enter the group right away (created or pre-existing same name).
+        data.str("id")?.takeIf { it.isNotBlank() }?.let { openGroup(it) }
         return if (data.bool("created") == true) {
-            "已创建群「$trimmed」"
+            "已创建群「$trimmed」（${picked.size} 位成员）"
         } else {
-            "群「$trimmed」已存在"
+            "群「$trimmed」已存在，已为你打开"
         }
     }
 
@@ -1885,6 +2815,7 @@ class RemoteController(
                 tick += 1
                 pollRunningDispatches()
                 refreshConfirmations()
+                checkLoginSyncCommands()
                 if (tick % 2 == 0) runCatching { refreshSnapshot() }
             }
         }
@@ -1942,6 +2873,7 @@ class RemoteController(
                 messageCount = obj.int("messageCount") ?: 0,
                 lastPreview = obj.str("lastPreview") ?: "",
                 workflowMode = obj.str("workflowMode") ?: "",
+                memoryIsolated = obj.bool("memoryIsolated") ?: false,
             )
         } ?: emptyList()
         _state.update { state ->
@@ -2076,9 +3008,14 @@ class RemoteController(
         groupPollJob?.cancel()
     }
 
-    suspend fun sendChat(text: String): String {
+    suspend fun sendChat(
+        text: String,
+        attachments: List<RemoteAttachmentDraft> = emptyList(),
+        clientRequestId: String = UUID.randomUUID().toString(),
+        onProgress: (RemoteAttachmentProgress) -> Unit = {},
+    ): String {
         val trimmed = text.trim()
-        require(trimmed.isNotEmpty()) { "消息不能为空" }
+        require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "消息不能为空" }
         require(trimmed.length <= 8_000) { "消息超过 8000 字上限" }
         val accountId = _state.value.selectedAccountId
             ?: throw RemoteException("尚未选择账号")
@@ -2089,7 +3026,12 @@ class RemoteController(
                 sendingChat = true,
                 chat = chat?.copy(
                     messages = chat.messages + RemoteChatMessage(
-                        role = "user", content = trimmed, pending = true,
+                        role = "user",
+                        content = trimmed.ifEmpty { "请查看并分析附件内容。" } +
+                            if (attachments.isEmpty()) ""
+                            else "\n[附件 ×${attachments.size}：" +
+                                attachments.joinToString("、") { it.name } + "]",
+                        pending = true,
                     ),
                     isGenerating = true,
                     error = null,
@@ -2098,13 +3040,22 @@ class RemoteController(
         }
         startChatPolling()
         return try {
-            rpc(
-                "relay.sendChat",
-                buildJsonObject {
-                    put("accountId", accountId)
-                    put("text", trimmed)
-                },
-            )
+            if (attachments.isNotEmpty()) {
+                uploadAttachments(attachments, onProgress)
+            }
+            val params = buildJsonObject {
+                put("accountId", accountId)
+                put("text", trimmed)
+                put("clientRequestId", clientRequestId)
+                if (attachments.isNotEmpty()) {
+                    put("attachmentUploadIds", attachmentIdsJson(attachments))
+                }
+            }
+            if (attachments.isNotEmpty()) {
+                rpcBoundE2ee("relay.sendChat", params)
+            } else {
+                rpc("relay.sendChat", params)
+            }
             scope.launch {
                 delay(1_200)
                 refreshChat()
@@ -2116,9 +3067,7 @@ class RemoteController(
                 val chat = state.chat
                 state.copy(
                     chat = chat?.copy(
-                        messages = chat.messages.filterNot {
-                            it.pending && it.content == trimmed
-                        },
+                        messages = chat.messages.filterNot { it.pending },
                         isGenerating = false,
                         error = e.message ?: "发送失败",
                     ),
@@ -2133,21 +3082,45 @@ class RemoteController(
     suspend fun newChat(): String {
         val accountId = _state.value.selectedAccountId
             ?: throw RemoteException("尚未选择账号")
-        rpc(
-            "relay.newChat",
-            buildJsonObject { put("accountId", accountId) },
-        )
+        if (!isConnected) throw RemoteException("电脑离线，无法新建会话")
+        // Clear first so a pending echo from the old thread can never
+        // leak into the fresh one; restore the old chat on failure.
+        val previousChat = _state.value.chat
         _state.update { state ->
             state.copy(
                 chat = RemoteChatState(accountId = accountId, loading = true),
                 threads = emptyList(),
             )
         }
-        scope.launch {
-            delay(900)
-            refreshChat()
+        return try {
+            // Mac clicks the real 新建旁聊 control and verifies a fresh
+            // thread (batch A; loading muse.ai/ root was the main chat,
+            // not a new conversation). It returns the new chat payload.
+            val data = rpc(
+                "relay.newChat",
+                buildJsonObject { put("accountId", accountId) },
+            )
+            if (data["messages"] != null) {
+                applyChatPayload(accountId, data)
+            } else {
+                // Older Mac build: no payload, read back after a beat.
+                scope.launch {
+                    delay(900)
+                    refreshChat()
+                }
+            }
+            startChatPolling()
+            "已在 Mac 上为该账号新建会话"
+        } catch (e: Exception) {
+            _state.update { state ->
+                if (state.selectedAccountId == accountId) {
+                    state.copy(chat = previousChat)
+                } else {
+                    state
+                }
+            }
+            throw e
         }
-        return "已在 Mac 上为该账号新建对话"
     }
 
     suspend fun loadThreads() {
@@ -2218,6 +3191,7 @@ class RemoteController(
                     name = summary?.name ?: groupId,
                     memberNames = summary?.memberNames ?: emptyList(),
                     workflowMode = normalizeGroupWorkflow(summary?.workflowMode),
+                    memoryIsolated = summary?.memoryIsolated ?: false,
                     loading = true,
                 ),
             )
@@ -2282,6 +3256,8 @@ class RemoteController(
                             data.str("workflowMode")
                                 ?: state.groupDetail?.workflowMode,
                         ),
+                        memoryIsolated = data.bool("memoryIsolated")
+                            ?: state.groupDetail?.memoryIsolated ?: false,
                         messages = messages,
                         loading = false,
                         error = null,
@@ -2327,9 +3303,15 @@ class RemoteController(
      * applies parallel/commander/review/a2a_relay to this dispatch
      * even if a mode switch raced the send.
      */
-    suspend fun sendGroup(text: String, workflowMode: String? = null): String {
+    suspend fun sendGroup(
+        text: String,
+        workflowMode: String? = null,
+        attachments: List<RemoteAttachmentDraft> = emptyList(),
+        clientRequestId: String = UUID.randomUUID().toString(),
+        onProgress: (RemoteAttachmentProgress) -> Unit = {},
+    ): String {
         val trimmed = text.trim()
-        require(trimmed.isNotEmpty()) { "消息不能为空" }
+        require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "消息不能为空" }
         require(trimmed.length <= 8_000) { "消息超过 8000 字上限" }
         val groupId = _state.value.selectedGroupId
             ?: throw RemoteException("尚未打开群聊")
@@ -2342,9 +3324,10 @@ class RemoteController(
         _state.update { it.copy(sendingGroup = true) }
         startGroupPolling()
         return try {
-            rpc(
-                "relay.sendGroup",
-                buildJsonObject {
+            if (attachments.isNotEmpty()) {
+                uploadAttachments(attachments, onProgress)
+            }
+            val groupParams = buildJsonObject {
                     put("groupId", groupId)
                     put("text", trimmed)
                     put("workflowMode", mode)
@@ -2362,8 +3345,16 @@ class RemoteController(
                             ),
                         )
                     }
-                },
-            )
+                    put("clientRequestId", clientRequestId)
+                    if (attachments.isNotEmpty()) {
+                        put("attachmentUploadIds", attachmentIdsJson(attachments))
+                    }
+                }
+            if (attachments.isNotEmpty()) {
+                rpcBoundE2ee("relay.sendGroup", groupParams)
+            } else {
+                rpc("relay.sendGroup", groupParams)
+            }
             scope.launch {
                 delay(800)
                 refreshGroupDetail()
@@ -2429,6 +3420,54 @@ class RemoteController(
         }
     }
 
+    /**
+     * 1.13.8: toggle the open Mac group's isolation switches.
+     * Turning sync off makes it Mac-local-only and invisible here.
+     */
+    suspend fun setChatIsolation(
+        sync: Boolean?,
+        isolated: Boolean?,
+        deleteRemoteCopy: Boolean?,
+    ): String {
+        val groupId = _state.value.selectedGroupId
+            ?: throw RemoteException("尚未打开群聊")
+        if (!isConnected) throw RemoteException("电脑离线，无法修改对话隔离")
+        rpc(
+            "relay.setChatIsolation",
+            buildJsonObject {
+                put("groupId", groupId)
+                if (sync != null) put("sync", sync)
+                if (isolated != null) put("isolated", isolated)
+                if (deleteRemoteCopy != null) {
+                    put("deleteRemoteCopy", deleteRemoteCopy)
+                }
+            },
+        )
+        if (sync == false) {
+            _state.update { state ->
+                state.copy(
+                    groupChats = state.groupChats.filterNot { it.id == groupId },
+                )
+            }
+            closeGroup()
+            return "已设为 Mac 仅本机·已隔离：手机端不可见，历史保留在 Mac"
+        }
+        if (isolated != null) {
+            _state.update { state ->
+                state.copy(
+                    groupDetail = state.groupDetail?.copy(
+                        memoryIsolated = isolated,
+                    ),
+                    groupChats = state.groupChats.map { g ->
+                        if (g.id == groupId) g.copy(memoryIsolated = isolated) else g
+                    },
+                )
+            }
+        }
+        scope.launch { refreshSnapshotThrottled() }
+        return if (isolated == true) "记忆隔离已开启" else "对话隔离设置已更新"
+    }
+
     // ---- foreground service -----------------------------------------------------
 
     private fun updateForegroundService() {
@@ -2490,3 +3529,30 @@ internal fun JsonObject.strList(key: String): List<String> =
     (this[key] as? JsonArray)?.mapNotNull {
         (it as? JsonPrimitive)?.contentOrNull
     } ?: emptyList()
+
+
+internal fun LocalApprovalHistoryRecord.toRemoteHistory(): RemoteApprovalHistory =
+    RemoteApprovalHistory(
+        cardId = cardId,
+        member = member,
+        group = group,
+        kind = kind,
+        decisionLabel = decisionLabel,
+        atMs = atMs,
+        result = result,
+        summary = summary,
+        source = source,
+    )
+
+internal fun RemoteApprovalHistory.toLocalRecord(): LocalApprovalHistoryRecord =
+    LocalApprovalHistoryRecord(
+        cardId = cardId,
+        member = member,
+        group = group,
+        kind = kind,
+        decisionLabel = decisionLabel,
+        atMs = atMs,
+        result = result,
+        summary = summary,
+        source = source,
+    )

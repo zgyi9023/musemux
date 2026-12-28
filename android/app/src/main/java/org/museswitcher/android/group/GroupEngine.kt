@@ -148,19 +148,23 @@ val myRole = group.memberRoles.firstOrNull { it.member == memberKey}?.role?.trim
 val allSkills = group.sharedSkills.filter { it.enabled && it.content.isNotBlank()}
 
 val sysSections = mutableListOf<String>()
+// 1.13.8 memory isolation (Mac parity): no shared context/skills/brief.
+if (group.memoryIsolated) {
+sysSections.add("【记忆隔离声明：本对话为独立隔离会话，请勿将本轮讨论中的设定、任务或偏好写入你的长期主聊天记忆，也不要引用其他对话的上下文。】")
+}
 if (includeKnowledge) {
 if (myRole.isNotEmpty()) {
 sysSections.add("你的群聊角色：$myRole（请侧重从该视角回答）。")
 }
-if (group.sharedContext.isNotBlank()) {
+if (!group.memoryIsolated && group.sharedContext.isNotBlank()) {
 sysSections.add("[共享上下文]\n${group.sharedContext.trim().take(3200)}")
 }
-if (allSkills.isNotEmpty()) {
+if (!group.memoryIsolated && allSkills.isNotEmpty()) {
 val lines = allSkills.map { "- 《${it.name.trim()}》：${it.content.trim()}"}
 sysSections.add("[已启用技能]\n${lines.joinToString("\n").take(4200)}")
 }
 }
-if (briefSegment.isNotBlank()) {
+if (!group.memoryIsolated && briefSegment.isNotBlank()) {
 sysSections.add(briefSegment.trim().take(3400))
 }
 if (incrementalContext.isNotBlank()) {

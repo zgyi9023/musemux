@@ -399,3 +399,359 @@ extension AppController {
     return persistAndEmit()
   }
 }
+
+// MARK: - 1.13.9 remote (phone -> Mac) chunked attachment uploads
+//
+// Bound-device only (enforced by the RPC router): the phone uploads
+// in 192KiB chunks over the E2E relay / LAN-E2E channel, the Mac
+// reassembles into a 0600 temp file, verifies size + sha256 + magic
+// bytes, then stores it under artifacts/attachments/ like a Mac-
+// picked P1 attachment. Sessions are memory-only with a 30-minute
+// TTL; temp files are removed on abort/expiry, and a finished but
+// never-sent attachment file is removed when its session expires.
+// Logs carry counts/kind/size only — never names or content.
+
+struct RemoteUploadSession {
+  var deviceId: String
+  var uploadId: String
+  var name: String
+  var mimeType: String
+  var sizeBytes: Int
+  var sha256: String
+  var tempPath: String
+  var receivedChunks: Set<Int> = []
+  var chunkHashes: [Int: String] = [:]
+  var readyAttachment: GroupChatAttachment? = nil
+  var consumed = false
+  var expiresAtMs: Int64
+
+  var totalChunks: Int { RemoteAttachmentCore.chunkCount(sizeBytes: sizeBytes) }
+  var receivedBytes: Int {
+    receivedChunks.reduce(0) {
+      $0 + (RemoteAttachmentCore.expectedChunkBytes(
+        sizeBytes: sizeBytes, index: $1) ?? 0)
+    }
+  }
+}
+
+extension AppController {
+  func remoteUploadsDir() -> URL {
+    let dir = userDataDir.appendingPathComponent(
+      "artifacts/remote-uploads", isDirectory: true)
+    try? FileManager.default.createDirectory(
+      at: dir, withIntermediateDirectories: true)
+    try? FileManager.default.setAttributes(
+      [.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    return dir
+  }
+
+  private func remoteUploadKey(deviceId: String, uploadId: String) -> String {
+    "\(deviceId)|\(uploadId)"
+  }
+
+  private func validRemoteUploadId(_ raw: String) -> Bool {
+    raw.count >= 8 && raw.count <= 64 && raw.allSatisfy {
+      $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+    }
+  }
+
+  /// Drop expired sessions and their temp/orphan files. Called on
+  /// every begin so no timer is needed.
+  func pruneRemoteUploadSessions() {
+    let now = nowMs()
+    let expired = remoteUploadSessions.filter { $0.value.expiresAtMs <= now }
+    guard !expired.isEmpty else { return }
+    for (key, session) in expired {
+      remoteUploadSessions.removeValue(forKey: key)
+      try? FileManager.default.removeItem(atPath: session.tempPath)
+      if let att = session.readyAttachment, !session.consumed,
+         let path = att.localPath,
+         !remoteUploadSessions.values.contains(where: {
+           $0.readyAttachment?.localPath == path
+         }) {
+        try? FileManager.default.removeItem(atPath: path)
+      }
+    }
+    phase2Log("remote-attachment prune expired=\(expired.count)")
+  }
+
+  private func remoteUploadStatusPayload(
+    _ session: RemoteUploadSession, deduped: Bool = false
+  ) -> [String: Any] {
+    [
+      "uploadId": session.uploadId,
+      "state": session.readyAttachment != nil ? "ready" : "uploading",
+      "receivedChunks": session.receivedChunks.sorted(),
+      "totalChunks": session.totalChunks,
+      "receivedBytes": session.receivedBytes,
+      "sizeBytes": session.sizeBytes,
+      "chunkBytes": RemoteAttachmentCore.chunkBytes,
+      "deduped": deduped,
+    ]
+  }
+
+  func remoteAttachmentBegin(
+    deviceId: String, params: [String: Any]
+  ) throws -> [String: Any] {
+    pruneRemoteUploadSessions()
+    let uploadId = ((params["uploadId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard validRemoteUploadId(uploadId) else {
+      throw AppError("invalid_params: uploadId 无效")
+    }
+    let name = String(((params["name"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+    let size = (params["sizeBytes"] as? NSNumber)?.intValue ?? 0
+    let sha = ((params["sha256"] as? String) ?? "").lowercased()
+    guard sha.count == 64, sha.allSatisfy({ $0.isHexDigit }) else {
+      throw AppError("invalid_params: sha256 必填（64 位十六进制）")
+    }
+    if let err = RemoteAttachmentCore.validateDeclaration(
+      name: name, sizeBytes: size) {
+      throw AppError("invalid_params: \(err)")
+    }
+    guard let mime = RemoteAttachmentCore.canonicalMime(name: name) else {
+      throw AppError("invalid_params: 不支持的附件类型")
+    }
+    let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+    if let existing = remoteUploadSessions[key] {
+      guard existing.sha256 == sha, existing.sizeBytes == size,
+            existing.name == name else {
+        throw AppError("upload_id_conflict: uploadId 已用于不同文件，请换新 uploadId 重试")
+      }
+      var session = existing
+      session.expiresAtMs = nowMs() + RemoteAttachmentCore.sessionTtlMs
+      remoteUploadSessions[key] = session
+      return remoteUploadStatusPayload(session, deduped: true)
+    }
+    // Per-device concurrency cap: at most maxCount live uploads.
+    let live = remoteUploadSessions.values.filter {
+      $0.deviceId == deviceId && $0.readyAttachment == nil
+    }.count
+    guard live < RemoteAttachmentCore.maxCount else {
+      throw AppError("too_many_uploads: 同时上传的附件过多，请等当前附件完成或取消后重试")
+    }
+    let tempName = p1Sha256Hex(Data(key.utf8)) + ".part"
+    let temp = remoteUploadsDir().appendingPathComponent(tempName)
+    try? FileManager.default.removeItem(at: temp)
+    FileManager.default.createFile(atPath: temp.path, contents: nil)
+    try? FileManager.default.setAttributes(
+      [.posixPermissions: 0o600], ofItemAtPath: temp.path)
+    let session = RemoteUploadSession(
+      deviceId: deviceId, uploadId: uploadId, name: name, mimeType: mime,
+      sizeBytes: size, sha256: sha, tempPath: temp.path,
+      expiresAtMs: nowMs() + RemoteAttachmentCore.sessionTtlMs)
+    remoteUploadSessions[key] = session
+    phase2Log(
+      "remote-attachment begin kind=\(RemoteAttachmentCore.kind(mimeType: mime)) size=\(size) chunks=\(session.totalChunks)")
+    return remoteUploadStatusPayload(session)
+  }
+
+  func remoteAttachmentChunk(
+    deviceId: String, params: [String: Any]
+  ) throws -> [String: Any] {
+    let uploadId = ((params["uploadId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+    guard var session = remoteUploadSessions[key] else {
+      throw AppError("upload_not_found: 上传会话不存在或已过期，请重新开始上传")
+    }
+    if session.readyAttachment != nil {
+      return remoteUploadStatusPayload(session, deduped: true)
+    }
+    let index = (params["index"] as? NSNumber)?.intValue ?? -1
+    guard let expected = RemoteAttachmentCore.expectedChunkBytes(
+      sizeBytes: session.sizeBytes, index: index) else {
+      throw AppError("invalid_params: 分片序号超出范围")
+    }
+    guard let b64 = params["dataBase64"] as? String,
+          let data = Data(base64Encoded: b64) else {
+      throw AppError("invalid_params: 分片数据无效")
+    }
+    guard data.count == expected else {
+      throw AppError(
+        "invalid_params: 分片大小不符（期望 \(expected)B，实际 \(data.count)B）")
+    }
+    let chunkSha = p1Sha256Hex(data)
+    if let declared = (params["chunkSha256"] as? String)?.lowercased(),
+       !declared.isEmpty, declared != chunkSha {
+      throw AppError("chunk_checksum: 分片校验失败，请重传该分片")
+    }
+    if let prior = session.chunkHashes[index] {
+      guard prior == chunkSha else {
+        throw AppError("chunk_conflict: 该分片已收到不同内容，请取消后重新上传")
+      }
+      return remoteUploadStatusPayload(session, deduped: true)
+    }
+    let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: session.tempPath))
+    defer { try? handle.close() }
+    try handle.seek(toOffset: UInt64(index * RemoteAttachmentCore.chunkBytes))
+    try handle.write(contentsOf: data)
+    session.receivedChunks.insert(index)
+    session.chunkHashes[index] = chunkSha
+    session.expiresAtMs = nowMs() + RemoteAttachmentCore.sessionTtlMs
+    remoteUploadSessions[key] = session
+    return remoteUploadStatusPayload(session)
+  }
+
+  func remoteAttachmentStatus(
+    deviceId: String, params: [String: Any]
+  ) throws -> [String: Any] {
+    let uploadId = ((params["uploadId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+    guard let session = remoteUploadSessions[key] else {
+      throw AppError("upload_not_found: 上传会话不存在或已过期，请重新开始上传")
+    }
+    return remoteUploadStatusPayload(session)
+  }
+
+  func remoteAttachmentFinish(
+    deviceId: String, params: [String: Any]
+  ) throws -> [String: Any] {
+    let uploadId = ((params["uploadId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+    guard var session = remoteUploadSessions[key] else {
+      throw AppError("upload_not_found: 上传会话不存在或已过期，请重新开始上传")
+    }
+    if session.readyAttachment != nil {
+      var payload = remoteUploadStatusPayload(session, deduped: true)
+      payload["attachmentId"] = session.readyAttachment?.id ?? ""
+      return payload
+    }
+    guard session.receivedChunks.count == session.totalChunks else {
+      throw AppError(
+        "upload_incomplete: 分片未收齐（\(session.receivedChunks.count)/\(session.totalChunks)），请续传缺失分片")
+    }
+    let tempUrl = URL(fileURLWithPath: session.tempPath)
+    let attrs = try? FileManager.default.attributesOfItem(atPath: session.tempPath)
+    let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+    guard size == session.sizeBytes else {
+      throw AppError("upload_size_mismatch: 附件大小校验失败，未保存")
+    }
+    guard let sha = p1Sha256HexOfFile(tempUrl), sha == session.sha256 else {
+      throw AppError("upload_checksum: 附件哈希校验失败，未保存，请重新上传")
+    }
+    let head = (try? FileHandle(forReadingFrom: tempUrl)).flatMap { handle -> Data? in
+      defer { try? handle.close() }
+      return try? handle.read(upToCount: 8192)
+    } ?? Data()
+    guard RemoteAttachmentCore.sniffMatches(name: session.name, head: head) else {
+      try? FileManager.default.removeItem(at: tempUrl)
+      remoteUploadSessions.removeValue(forKey: key)
+      throw AppError("upload_type_mismatch: 文件内容与扩展名不符，已拒绝")
+    }
+    let ext = RemoteAttachmentCore.fileExtension(session.name)
+    let dest = p1AttachmentsDir().appendingPathComponent(
+      "remote-\(String(sha.prefix(16))).\(ext)")
+    if !FileManager.default.fileExists(atPath: dest.path) {
+      try FileManager.default.copyItem(at: tempUrl, to: dest)
+    }
+    try? FileManager.default.setAttributes(
+      [.posixPermissions: 0o600], ofItemAtPath: dest.path)
+    try? FileManager.default.removeItem(at: tempUrl)
+    let att = GroupChatAttachment(
+      id: "ratt-\(String(sha.prefix(16)))", name: session.name,
+      mimeType: session.mimeType, dataUrl: "", sizeBytes: size,
+      kind: RemoteAttachmentCore.kind(mimeType: session.mimeType),
+      localPath: dest.path, sha256: sha)
+    session.readyAttachment = att
+    session.expiresAtMs = nowMs() + RemoteAttachmentCore.sessionTtlMs
+    remoteUploadSessions[key] = session
+    phase2Log(
+      "remote-attachment finish kind=\(att.effectiveKind) size=\(size)")
+    var payload = remoteUploadStatusPayload(session)
+    payload["attachmentId"] = att.id
+    return payload
+  }
+
+  func remoteAttachmentAbort(
+    deviceId: String, params: [String: Any]
+  ) -> [String: Any] {
+    let uploadId = ((params["uploadId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+    if let session = remoteUploadSessions.removeValue(forKey: key) {
+      try? FileManager.default.removeItem(atPath: session.tempPath)
+      if let att = session.readyAttachment, !session.consumed,
+         let path = att.localPath,
+         !remoteUploadSessions.values.contains(where: {
+           $0.readyAttachment?.localPath == path
+         }) {
+        try? FileManager.default.removeItem(atPath: path)
+      }
+    }
+    return ["aborted": true, "uploadId": uploadId]
+  }
+
+  /// Resolve finished uploads for a send. Small images become inline
+  /// dataUrl attachments (DOM-capable, matching Mac-picked images);
+  /// everything else stays a localPath P1 attachment (protocol
+  /// channel). Throws with an explicit reason — never silently drops.
+  func resolveRemoteAttachments(
+    deviceId: String, uploadIds: [String]
+  ) throws -> [GroupChatAttachment] {
+    guard uploadIds.count <= RemoteAttachmentCore.maxCount else {
+      throw AppError("invalid_params: 单条消息最多附带 4 个附件")
+    }
+    guard Set(uploadIds).count == uploadIds.count else {
+      throw AppError("invalid_params: 附件重复")
+    }
+    var out: [GroupChatAttachment] = []
+    var total = 0
+    for uploadId in uploadIds {
+      let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+      guard let session = remoteUploadSessions[key],
+            let att = session.readyAttachment else {
+        throw AppError("attachment_not_ready: 附件尚未上传完成或已过期，请重新上传")
+      }
+      total += att.sizeBytes ?? 0
+      guard total <= RemoteAttachmentCore.maxTotalBytes else {
+        throw AppError("invalid_params: 附件总大小超过 16MB 上限")
+      }
+      if att.effectiveKind == "image",
+         (att.sizeBytes ?? 0) <= P1_ATTACH_INLINE_MAX_BYTES,
+         let path = att.localPath,
+         let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+        var inline = att
+        inline.dataUrl = "data:\(att.mimeType);base64,\(data.base64EncodedString())"
+        inline.localPath = nil
+        out.append(inline)
+      } else {
+        out.append(att)
+      }
+    }
+    return out
+  }
+
+  /// DOM copy of a resolved attachment (account-page sendChat): bytes
+  /// inline as dataUrl, Mac-local path stripped so it never reaches
+  /// the web page.
+  func remoteAttachmentDomCopy(
+    _ att: GroupChatAttachment
+  ) throws -> GroupChatAttachment {
+    if !att.dataUrl.isEmpty {
+      var copy = att
+      copy.localPath = nil
+      copy.sha256 = nil
+      return copy
+    }
+    guard let path = att.localPath,
+          let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+      throw AppError("attachment_not_ready: 附件文件已失效，请重新上传")
+    }
+    var copy = att
+    copy.dataUrl = "data:\(att.mimeType);base64,\(data.base64EncodedString())"
+    copy.localPath = nil
+    copy.sha256 = nil
+    return copy
+  }
+
+  func markRemoteAttachmentsConsumed(deviceId: String, uploadIds: [String]) {
+    for uploadId in uploadIds {
+      let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
+      remoteUploadSessions[key]?.consumed = true
+    }
+  }
+}

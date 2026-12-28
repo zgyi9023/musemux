@@ -13,17 +13,37 @@ import Security
 
 /// Who is calling `handleRelayRpc`. Bound devices get the §7 whitelist;
 /// LAN and legacy relay keep the historical full method set.
+/// 1.13.5: `boundDeviceLan` is a registered bound device that reached
+/// this Mac over the LAN HTTP server inside an E2E session (same
+/// P-256 ECDH + AES-GCM framing as the relay, channel id "lan").
+/// It gets the same whitelist and the same signed-decision checks as
+/// a relay bound device; plain `.lan` (token-only PWA / unbound
+/// phone) still cannot decide confirmation cards.
 enum RelayCaller: Sendable, Equatable {
   case lan
   case legacyRelay
   case boundDevice(id: String)
+  case boundDeviceLan(id: String)
 
   var dedupeScope: String {
     switch self {
     case .lan: return "lan"
     case .legacyRelay: return "legacy"
-    case .boundDevice(let id): return id
+    case .boundDevice(let id), .boundDeviceLan(let id): return id
     }
+  }
+
+  /// Registered-device id for bound callers (relay or LAN E2E), else nil.
+  var boundDeviceId: String? {
+    switch self {
+    case .boundDevice(let id), .boundDeviceLan(let id): return id
+    case .lan, .legacyRelay: return nil
+    }
+  }
+
+  var isLanBound: Bool {
+    if case .boundDeviceLan = self { return true }
+    return false
   }
 }
 
@@ -150,6 +170,49 @@ enum RemoteCrypto {
     ephPub: String, nonceC: String, ts: Int64
   ) -> String {
     "musemux-remote/v2/hello\n\(roomId)\n\(deviceId)\n\(idPub)\n\(ephPub)\n\(nonceC)\n\(ts)"
+  }
+
+  /// Channel id used in place of roomId for LAN-direct E2E sessions
+  /// (hello/welcome/transcript/AAD/inner roomId). Relay roomIds are
+  /// random hex, so "lan" can never collide with a relay session:
+  /// frames and signatures are domain-separated by construction.
+  static let lanChannelId = "lan"
+
+  /// LAN decision signature (1.13.5): same fields as the relay decide
+  /// string plus a fresh 16-byte nonce the Mac caches, so a captured
+  /// decision cannot be replayed even inside the timestamp window.
+  static func decideLanSigningString(
+    deviceId: String, cardId: String, decision: String,
+    clientRequestId: String, nonce: String, ts: Int64
+  ) -> String {
+    "musemux-remote/v2/decide-lan\n\(deviceId)\n\(cardId)\n\(decision)\n\(clientRequestId)\n\(nonce)\n\(ts)"
+  }
+
+  /// 1.13.7 login-sync pull (phone -> Mac, LAN E2E only): the phone
+  /// signs a fresh nonce so a captured pull cannot be replayed; the
+  /// Mac additionally requires a one-time offer it created after the
+  /// user ticked accounts + confirmed on the Mac.
+  static func loginSyncPullSigningString(
+    deviceId: String, nonce: String, ts: Int64
+  ) -> String {
+    "musemux-remote/v2/login-sync-pull\n\(deviceId)\n\(nonce)\n\(ts)"
+  }
+
+  /// 1.13.7 phone-logout command (Mac -> phone, relay or LAN; carries
+  /// no cookie): signed with the host identity key, verified by the
+  /// phone against the pinned host public key.
+  static func loginSyncLogoutSigningString(
+    deviceId: String, commandId: String, accountId: String, requestedAtMs: Int64
+  ) -> String {
+    "musemux-remote/v2/login-sync-logout\n\(deviceId)\n\(commandId)\n\(accountId)\n\(requestedAtMs)"
+  }
+
+  /// 1.13.7 phone ack after executing a logout command.
+  static func loginSyncLogoutAckSigningString(
+    deviceId: String, commandId: String, accountId: String,
+    nonce: String, ts: Int64
+  ) -> String {
+    "musemux-remote/v2/login-sync-logout-ack\n\(deviceId)\n\(commandId)\n\(accountId)\n\(nonce)\n\(ts)"
   }
 
   static func welcomeSigningString(

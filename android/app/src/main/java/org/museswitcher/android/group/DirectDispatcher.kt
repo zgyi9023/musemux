@@ -335,7 +335,8 @@ class DirectDispatcher(
 
     fun directProtocolTitle(chat: DirectChatRecord): String {
         val alias = memberAlias(stateAccess.snapshot(), chat.member)
-        return "Switcher单聊·$alias·${chat.id.take(6)}"
+        val base = "Switcher单聊·$alias·${chat.id.take(6)}"
+        return if (chat.isolationEpoch > 0) "$base·隔离${chat.isolationEpoch}" else base
     }
 
     private suspend fun runProtocolTurn(
@@ -365,7 +366,10 @@ class DirectDispatcher(
             return
         }
         val title = directProtocolTitle(chat)
-        val prompt = content.ifBlank { "请查看并分析附图内容。" }
+        val isoNote = if (chat.memoryIsolated) {
+            "【记忆隔离声明：本对话为独立隔离会话，请勿将本轮讨论中的设定、任务或偏好写入你的长期主聊天记忆，也不要引用其他对话的上下文。】\n\n"
+        } else ""
+        val prompt = isoNote + content.ifBlank { "请查看并分析附图内容。" }
         val attachDir = File(filesDir, "protocol-attach-$replyId")
         val attachPaths = mutableListOf<String>()
         if (attachments.isNotEmpty()) {

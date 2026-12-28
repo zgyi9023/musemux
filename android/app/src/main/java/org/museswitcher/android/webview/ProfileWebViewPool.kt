@@ -1,9 +1,11 @@
 package org.museswitcher.android.webview
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.app.DownloadManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -14,6 +16,7 @@ import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -23,6 +26,7 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.core.content.ContextCompat
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
@@ -36,6 +40,7 @@ import org.museswitcher.android.data.CookieSpec
 import org.museswitcher.android.data.MuseJson
 import org.museswitcher.android.data.QuotaInfo
 import org.museswitcher.android.data.WebDavSync
+import org.museswitcher.android.data.grantedMediaResources
 
 /**
  * Manages isolated multi-account WebViews backed by AndroidX WebKit `ProfileStore`,
@@ -53,6 +58,9 @@ class ProfileWebViewPool(
     private val onAutoApproved: (accountId: String, label: String) -> Unit,
     private val onPageProgress: (accountId: String, progress: Int) -> Unit,
     private val onToast: (String) -> Unit,
+    // Runtime RECORD_AUDIO request for in-page dictation; the host
+    // activity shows the system permission dialog and reports back.
+    private val onRequestAudioPermission: (onResult: (Boolean) -> Unit) -> Unit = { it(false) },
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
@@ -302,6 +310,67 @@ class ProfileWebViewPool(
         activeWebView()?.loadUrl(MUSE_HOME_URL)
     }
 
+    /**
+     * Local-mode 新建会话 (batch A): click the page's real
+     * 新建旁聊 / 新对话 control in the active account WebView.
+     * Loading the muse.ai root is the main chat, NOT a new
+     * conversation — that was the remote-mode bug; do not repeat it
+     * here. If only the side-chat panel toggle is visible, open the
+     * panel and retry once. Origin-locked to muse.ai like the other
+     * bridge injections.
+     */
+    fun newChatActive(onResult: (Boolean) -> Unit) {
+        val wv = activeWebView()
+        if (wv == null || !isMuseOrigin(wv.url)) {
+            onResult(false)
+            return
+        }
+        val js = """
+            (function(){
+              try {
+                var clean = function(s){ return String(s||'').replace(/\s+/g,' ').trim(); };
+                var vis = function(el){ var r = el.getBoundingClientRect();
+                  return r.width >= 12 && r.height >= 12 && r.bottom > 0 && r.right > 0; };
+                var NEW_RE = /(新建旁聊|新旁聊|开始旁聊|发起旁聊|新建对话|新对话|创建旁聊|new\s*side\s*chat|new\s*thread|new\s*chat|start\s*(a\s*)?side\s*chat)/i;
+                var SIDE_RE = /(旁聊|子对话|侧边对话|side\s*chats?|side\s*threads?)/i;
+                var els = Array.from(document.querySelectorAll(
+                  'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="link"], summary, div[tabindex], span[tabindex], [aria-label], [title]')).filter(vis);
+                var label = function(el){ return clean(el.getAttribute('aria-label') ||
+                  el.getAttribute('title') || el.innerText || el.textContent || ''); };
+                var bySize = function(a,b){ var ra=a.getBoundingClientRect(),
+                  rb=b.getBoundingClientRect();
+                  return (ra.width*ra.height)-(rb.width*rb.height); };
+                var fresh = els.filter(function(el){ return NEW_RE.test(label(el)); })
+                  .sort(bySize)[0];
+                if (fresh) { fresh.click(); return 'new'; }
+                var panel = els.filter(function(el){
+                  return SIDE_RE.test(label(el)) && !NEW_RE.test(label(el)); })
+                  .sort(bySize)[0];
+                if (panel && panel.getAttribute('aria-expanded') !== 'true') {
+                  panel.click(); return 'panel';
+                }
+                return 'none';
+              } catch(e) { return 'none'; }
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(js) { raw ->
+            when (decodeJsStringResult(raw)) {
+                "new" -> onResult(true)
+                "panel" -> Handler(Looper.getMainLooper()).postDelayed({
+                    val again = activeWebView()
+                    if (again == null || !isMuseOrigin(again.url)) {
+                        onResult(false)
+                    } else {
+                        again.evaluateJavascript(js) { raw2 ->
+                            onResult(decodeJsStringResult(raw2) == "new")
+                        }
+                    }
+                }, 650)
+                else -> onResult(false)
+            }
+        }
+    }
+
     fun canActiveGoBack(): Boolean = activeWebView()?.canGoBack() == true
 
     fun goBackActive(): Boolean {
@@ -333,6 +402,41 @@ class ProfileWebViewPool(
         cm.flush()
         warmViews[account.id]?.reload()
         return written
+    }
+
+    /**
+     * 1.13.7: expire exactly the synced cookies in this account's
+     * profile (local clear / Mac phone-logout). Other cookies the
+     * user created by signing in manually on the phone stay.
+     */
+    fun clearSyncedCookies(account: AccountRecord, cookies: List<CookieSpec>) {
+        if (!isMultiProfileSupported) {
+            val keys = cookies.map {
+                "${it.domain.lowercase()}|${it.path}|${it.name}"
+            }.toSet()
+            fallbackCookiesByAccount[account.id] =
+                fallbackCookiesByAccount[account.id].orEmpty().filter {
+                    "${it.domain.lowercase()}|${it.path}|${it.name}" !in keys
+                }
+            if (activeAccountId != account.id) return
+        }
+        val cm = cookieManagerFor(account)
+        for (c in cookies) {
+            val pair = CookieParser.toSetCookiePair(
+                c.copy(
+                    value = "",
+                    expirationDate = 0.0,
+                    session = false,
+                ),
+            ) ?: continue
+            // Expire in the past regardless of the original expiry.
+            cm.setCookie(
+                pair.first,
+                pair.second + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            )
+        }
+        cm.flush()
+        warmViews[account.id]?.reload()
     }
 
     fun exportCookiesFromProfile(account: AccountRecord): List<CookieSpec> {
@@ -494,6 +598,10 @@ class ProfileWebViewPool(
                 onPageProgress(account.id, newProgress)
             }
 
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                handleMediaPermissionRequest(request)
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>,
@@ -524,6 +632,45 @@ class ProfileWebViewPool(
         return wv
     }
 
+    /**
+     * In-page dictation (v1.13.6): grant microphone capture only to
+     * muse.ai / meta.com origins; camera is always denied and every
+     * other origin is denied outright. If the app itself does not yet
+     * hold RECORD_AUDIO, ask the host activity to request it at runtime
+     * first, then grant or deny the page request accordingly.
+     */
+    private fun handleMediaPermissionRequest(request: PermissionRequest?) {
+        if (request == null) return
+        val host = try {
+            Uri.parse(request.origin.toString()).host
+        } catch (_: Exception) {
+            null
+        }
+        val granted = grantedMediaResources(host, request.resources)
+        if (granted.isEmpty()) {
+            request.deny()
+            return
+        }
+        val hasPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPermission) {
+            request.grant(granted)
+            return
+        }
+        onRequestAudioPermission { ok ->
+            mainHandler.post {
+                if (ok) {
+                    request.grant(granted)
+                } else {
+                    request.deny()
+                    onToast("未授予录音权限，听写不可用；可在系统设置中为 MuseMux 开启麦克风权限")
+                }
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createOAuthPopupWebView(account: AccountRecord): WebView {
         val dialog = Dialog(context, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
@@ -539,6 +686,10 @@ class ProfileWebViewPool(
 
         popup.webViewClient = WebViewClient()
         popup.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                handleMediaPermissionRequest(request)
+            }
+
             override fun onCloseWindow(window: WebView?) {
                 dialog.dismiss()
                 popup.destroy()

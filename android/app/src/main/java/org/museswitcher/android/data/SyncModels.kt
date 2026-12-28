@@ -150,6 +150,8 @@ data class SyncGroupPayload(
     val brief: GroupBrief? = null,
     val briefAcks: List<GroupBriefAck> = emptyList(),
     val memberModels: List<GroupMemberModel> = emptyList(),
+    /** 1.13.8: isolation state of a synced chat (omitted when false). */
+    val memoryIsolated: Boolean = false,
 )
 
 @Serializable
@@ -210,6 +212,8 @@ data class SyncDirectChatPayload(
     val createdAtMs: Long = 0,
     val updatedAtMs: Long = 0,
     val model: String? = null,
+    /** 1.13.8: isolation state of a synced chat (omitted when false). */
+    val memoryIsolated: Boolean = false,
 )
 
 @Serializable
