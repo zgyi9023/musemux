@@ -1041,6 +1041,16 @@ private fun DirectChatPane(
                             Text(AppLang.bi(isEn, "发送", "Send"))
                         }
                     }
+                    Text(
+                        AppLang.bi(
+                            isEn,
+                            "附件 ≤4 个、不限制大小（大文件可能耗时，官方页面自身上限除外）",
+                            "Attachments: max 4, no size limit (large files may take a while; official page limits still apply)",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
                 }
             }
         },

@@ -2378,7 +2378,7 @@ class RemoteController(
             "Mac 同步到真实结果后会覆盖此记录）"
     }
 
-    // ---- 1.13.9 remote attachments -------------------------------------
+    // ---- Remote attachments (1.13.9+, channel-aware limits 1.13.10) ---
     //
     // Chunked upload over the bound E2E channel (relay frames, or the
     // LAN bound session — never plaintext LAN). Upload ids and the
@@ -2401,13 +2401,18 @@ class RemoteController(
         drafts: List<RemoteAttachmentDraft>,
         onProgress: (RemoteAttachmentProgress) -> Unit = {},
     ) {
-        require(drafts.size <= RemoteAttachmentLimits.MAX_COUNT) {
-            "单条消息最多附带 ${RemoteAttachmentLimits.MAX_COUNT} 个附件"
+        // Channel at upload time governs (the user may have switched
+        // transport since picking): LAN unlimited, relay 50/100MB.
+        // The Mac re-checks against the frame source regardless.
+        val channel = if (mode == Mode.LAN) {
+            RemoteAttachmentChannel.LAN
+        } else {
+            RemoteAttachmentChannel.RELAY
         }
+        remoteAttachmentSetRejection(
+            drafts.map { it.sizeBytes }, channel,
+        )?.let { throw RemoteException(it) }
         val totalBytes = drafts.sumOf { it.sizeBytes }
-        require(totalBytes <= RemoteAttachmentLimits.MAX_TOTAL_BYTES) {
-            "附件总大小超过 16MB 上限，请减少数量或压缩大图"
-        }
         if (!isConnected) throw RemoteException("电脑离线，附件未上传（草稿已保留）")
         var sentBefore = 0L
         drafts.forEachIndexed { fileIndex, draft ->
@@ -2475,7 +2480,7 @@ class RemoteController(
                         }
                         var lastError: Exception? = null
                         var delivered = false
-                        for (attempt in 0 until 3) {
+                        for (attempt in 0 until 4) {
                             try {
                                 rpcBoundE2ee("relay.attachmentChunk", params)
                                 delivered = true
@@ -2490,7 +2495,17 @@ class RemoteController(
                                 ) {
                                     throw e
                                 }
-                                if (attempt < 2) delay(600L * (attempt + 1))
+                                if (attempt < 3) {
+                                    // Relay/Mac rate limits heal with a
+                                    // longer pause; other errors retry fast.
+                                    delay(
+                                        if (msg.contains("rate_limited")) {
+                                            2_500L * (attempt + 1)
+                                        } else {
+                                            600L * (attempt + 1)
+                                        },
+                                    )
+                                }
                             }
                         }
                         if (!delivered) {

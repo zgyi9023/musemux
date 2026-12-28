@@ -84,6 +84,21 @@ class P1Test {
         }
         assertNotNull(validateAttachmentSet(many))
         assertNull(validateAttachmentSet(many.take(4)))
+        // 1.13.10 phone-local: no size cap, count cap retained.
+        val huge = (1..4).map {
+            GroupChatAttachment(
+                id = "h$it", kind = "file",
+                sizeBytes = 500L * 1024 * 1024,
+            )
+        }
+        assertNull(validateAttachmentSet(huge))
+        assertNotNull(
+            validateAttachmentSet(
+                huge + GroupChatAttachment(
+                    id = "h5", kind = "file", sizeBytes = 1,
+                ),
+            ),
+        )
         // Hash failure is explicit, never silent.
         assertTrue(
             verifyArtifactBody(100, "aaa", reportedSize = 100, reportedSha256 = "bbb")!!

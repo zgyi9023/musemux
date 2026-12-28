@@ -47,7 +47,10 @@ struct SidecarResult {
 enum ProtocolTurnResult {
   case reply(String)
   case handled(failKind: String?)
-  case fallbackDom
+  /// Pre-submit failure; reason carries the sidecar/platform error
+  /// so a platform-side size rejection is reported as-is instead of
+  /// a generic failure when DOM cannot take the attachments.
+  case fallbackDom(reason: String?)
 }
 
 let PROTOCOL_CIRCUIT_THRESHOLD = 3
@@ -433,8 +436,11 @@ extension AppController {
     }
     // P1: >2MB / video / file attachments go through the sidecar's
     // chunked fs/write upload (local-path streaming on desktop).
-    let total = attachments.reduce(0) { $0 + ($1.sizeBytes ?? 0) }
-    if total > 200 * 1024 * 1024 { return false }
+    // 1.13.10: no downstream total-size cap here — LAN remote
+    // attachments are size-unlimited and phone-local ones too; if
+    // the official platform itself rejects a file, that error is
+    // surfaced to the user (see fallbackDom reason).
+    _ = attachments
     return true
   }
 
@@ -445,7 +451,7 @@ extension AppController {
   ) async -> ProtocolTurnResult {
     guard let g = store.groupChats.first(where: { $0.id == groupId }),
           let acc = store.accounts.first(where: { $0.id == member.key.id }) else {
-      return .fallbackDom
+      return .fallbackDom(reason: nil)
     }
     let title = protocolSessionTitle(for: g)
     let syncKey = "\(groupId)|\(member.key.keyId)"
@@ -609,10 +615,12 @@ extension AppController {
           continue
         }
         phase2Log("protocol pre-submit failure x2, DOM fallback group=\(groupId) member=\(member.key.keyId) kind=\(res.kind)")
-        return .fallbackDom
+        let reason = (res.json["error"] as? String)
+          .map { String($0.prefix(300)) }
+        return .fallbackDom(reason: reason)
       }
     }
-    return .fallbackDom
+    return .fallbackDom(reason: nil)
   }
 
   func decodeApproval(_ raw: Any?) -> GroupApprovalRecord? {

@@ -34,7 +34,10 @@ const MUSE_INLINE_SINGLE_IMAGE_MAX: usize = 2 * 1024 * 1024;
 const MUSE_INLINE_TOTAL_IMAGE_MAX: usize = 3 * 1024 * 1024;
 const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
 #[cfg_attr(target_os = "android", allow(dead_code))]
-const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
+/// Cap for downloaded reply media bodies only (not attachments:
+/// 1.13.10 removed the local attachment size cap; platform-side
+/// rejections propagate as errors).
+const MUSE_MAX_MEDIA_BYTES: u64 = 200 * 1024 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
@@ -2560,7 +2563,6 @@ async fn upload_muse_chunked_bytes(
   Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
 async fn upload_muse_local_file(
   conn: &mut MuseNoiseConn,
   rel_path: &str,
@@ -2572,9 +2574,6 @@ async fn upload_muse_local_file(
     .map_err(|e| format!("无法读取本地附件「{filename}」: {e}"))?;
   if !meta.is_file() {
     return Err(format!("本地附件「{filename}」不是普通文件"));
-  }
-  if meta.len() > MUSE_MAX_LOCAL_STREAM_BYTES {
-    return Err(format!("本地附件「{filename}」超过 200MB 上传上限"));
   }
   if meta.len() == 0 {
     return upload_muse_chunked_bytes(conn, rel_path, filename, &[]).await;
@@ -2648,22 +2647,18 @@ async fn upload_muse_attachments(
 
     if att.data_base64.trim().is_empty() {
       if let Some(local_p) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        #[cfg(not(target_os = "android"))]
-        {
-          upload_muse_local_file(conn, &rel_path, &att.name, local_p).await?;
-          items.push(serde_json::json!({
-            "type": "file_ref",
-            "mime_type": mime,
-            "path": rel_path,
-            "filename": att.name,
-          }));
-          continue;
-        }
-        #[cfg(target_os = "android")]
-        {
-          let _ = local_p;
-          return Err(format!("移动端无法直接读取本地路径附件「{}」", att.name));
-        }
+        // Stream from the local path in fs/write chunks on every
+        // platform (1.13.10: Android included — phone-local large
+        // attachments previously always failed here; the file lives
+        // in app-private storage the sidecar process can read).
+        upload_muse_local_file(conn, &rel_path, &att.name, local_p).await?;
+        items.push(serde_json::json!({
+          "type": "file_ref",
+          "mime_type": mime,
+          "path": rel_path,
+          "filename": att.name,
+        }));
+        continue;
       }
     }
 
@@ -9035,7 +9030,7 @@ async fn resolve_studio_single_candidate(
   allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
 ) -> MuseStudioMediaItem {
-  let max_bytes = max_media_bytes.clamp(1024 * 1024, MUSE_MAX_LOCAL_STREAM_BYTES as usize);
+  let max_bytes = max_media_bytes.clamp(1024 * 1024, MUSE_MAX_MEDIA_BYTES as usize);
   match &cand.source {
     MuseMediaSource::DataUrl(data_url) => {
       if let Some((meta, b64)) = data_url.strip_prefix("data:").and_then(|s| s.split_once(',')) {
@@ -9779,7 +9774,7 @@ pub(crate) async fn download_studio_muse_media(
   if cookie_header.trim().is_empty() {
     return Err("缺少 Muse 登录 Cookie".to_string());
   }
-  let max_bytes = max_media_bytes.clamp(1024 * 1024, MUSE_MAX_LOCAL_STREAM_BYTES as usize);
+  let max_bytes = max_media_bytes.clamp(1024 * 1024, MUSE_MAX_MEDIA_BYTES as usize);
   let fallback = fallback_mime.unwrap_or("application/octet-stream");
   if let Some(rp) = remote_path.map(str::trim).filter(|s| !s.is_empty()) {
     for attempt in 0..2 {

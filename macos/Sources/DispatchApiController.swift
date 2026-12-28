@@ -217,7 +217,11 @@ extension AppController {
     _ = try await sendGroupMessage(
       groupId: group.id, content: text,
       targetMembers: target.map { [$0] }, autoChannels: nil,
-      attachments: attachments.isEmpty ? nil : attachments)
+      attachments: attachments.isEmpty ? nil : attachments,
+      // Phone-uploaded attachments were channel-validated at upload
+      // and resolve time; exempt them from the Mac-local P1 caps so
+      // LAN large files are not re-blocked downstream.
+      remoteAttachments: !resolvedAttachments.isEmpty)
     let after = store.groupChats.first(where: { $0.id == group.id })?.messages ?? []
     let newUser = after.last(where: { !beforeIds.contains($0.id) && $0.role == "user" })
     let id = UUID().uuidString.lowercased()

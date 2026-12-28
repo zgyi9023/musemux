@@ -390,7 +390,7 @@ class DirectDispatcher(
                             local.copyTo(dest, overwrite = true)
                             val expected = att.sha256
                             if (!expected.isNullOrBlank()) {
-                                val actual = CheckpointStore.sha256Hex(dest.readBytes())
+                                val actual = CheckpointStore.sha256Hex(dest)
                                 require(actual.equals(expected, ignoreCase = true)) {
                                     "附件哈希校验失败（${att.name ?: safeName}），文件可能已损坏，未发送"
                                 }

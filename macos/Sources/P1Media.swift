@@ -400,7 +400,7 @@ extension AppController {
   }
 }
 
-// MARK: - 1.13.9 remote (phone -> Mac) chunked attachment uploads
+// MARK: - Remote (phone -> Mac) chunked attachment uploads (1.13.9+, channel-aware limits 1.13.10)
 //
 // Bound-device only (enforced by the RPC router): the phone uploads
 // in 192KiB chunks over the E2E relay / LAN-E2E channel, the Mac
@@ -413,6 +413,11 @@ extension AppController {
 
 struct RemoteUploadSession {
   var deviceId: String
+  /// Channel the upload began on (frame source, Mac-decided).
+  /// Chunks/finish arriving on a stricter channel are re-checked
+  /// against that channel, so a LAN-started large file cannot be
+  /// pushed through the relay by switching transport mid-upload.
+  var channel: RemoteAttachmentCore.Channel = .relay
   var uploadId: String
   var name: String
   var mimeType: String
@@ -491,7 +496,8 @@ extension AppController {
   }
 
   func remoteAttachmentBegin(
-    deviceId: String, params: [String: Any]
+    deviceId: String, params: [String: Any],
+    channel: RemoteAttachmentCore.Channel
   ) throws -> [String: Any] {
     pruneRemoteUploadSessions()
     let uploadId = ((params["uploadId"] as? String) ?? "")
@@ -507,7 +513,7 @@ extension AppController {
       throw AppError("invalid_params: sha256 必填（64 位十六进制）")
     }
     if let err = RemoteAttachmentCore.validateDeclaration(
-      name: name, sizeBytes: size) {
+      name: name, sizeBytes: size, channel: channel) {
       throw AppError("invalid_params: \(err)")
     }
     guard let mime = RemoteAttachmentCore.canonicalMime(name: name) else {
@@ -520,6 +526,7 @@ extension AppController {
         throw AppError("upload_id_conflict: uploadId 已用于不同文件，请换新 uploadId 重试")
       }
       var session = existing
+      session.channel = channel
       session.expiresAtMs = nowMs() + RemoteAttachmentCore.sessionTtlMs
       remoteUploadSessions[key] = session
       return remoteUploadStatusPayload(session, deduped: true)
@@ -538,17 +545,19 @@ extension AppController {
     try? FileManager.default.setAttributes(
       [.posixPermissions: 0o600], ofItemAtPath: temp.path)
     let session = RemoteUploadSession(
-      deviceId: deviceId, uploadId: uploadId, name: name, mimeType: mime,
+      deviceId: deviceId, channel: channel, uploadId: uploadId,
+      name: name, mimeType: mime,
       sizeBytes: size, sha256: sha, tempPath: temp.path,
       expiresAtMs: nowMs() + RemoteAttachmentCore.sessionTtlMs)
     remoteUploadSessions[key] = session
     phase2Log(
-      "remote-attachment begin kind=\(RemoteAttachmentCore.kind(mimeType: mime)) size=\(size) chunks=\(session.totalChunks)")
+      "remote-attachment begin channel=\(channel.rawValue) kind=\(RemoteAttachmentCore.kind(mimeType: mime)) size=\(size) chunks=\(session.totalChunks)")
     return remoteUploadStatusPayload(session)
   }
 
   func remoteAttachmentChunk(
-    deviceId: String, params: [String: Any]
+    deviceId: String, params: [String: Any],
+    channel: RemoteAttachmentCore.Channel
   ) throws -> [String: Any] {
     let uploadId = ((params["uploadId"] as? String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -558,6 +567,12 @@ extension AppController {
     }
     if session.readyAttachment != nil {
       return remoteUploadStatusPayload(session, deduped: true)
+    }
+    // Frame-source channel governs: relay chunks of a file over the
+    // relay single-file cap are refused even if it began on LAN.
+    if let err = RemoteAttachmentCore.validateSet(
+      sizes: [session.sizeBytes], channel: channel) {
+      throw AppError("invalid_params: \(err)")
     }
     let index = (params["index"] as? NSNumber)?.intValue ?? -1
     guard let expected = RemoteAttachmentCore.expectedChunkBytes(
@@ -607,7 +622,8 @@ extension AppController {
   }
 
   func remoteAttachmentFinish(
-    deviceId: String, params: [String: Any]
+    deviceId: String, params: [String: Any],
+    channel: RemoteAttachmentCore.Channel
   ) throws -> [String: Any] {
     let uploadId = ((params["uploadId"] as? String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -619,6 +635,10 @@ extension AppController {
       var payload = remoteUploadStatusPayload(session, deduped: true)
       payload["attachmentId"] = session.readyAttachment?.id ?? ""
       return payload
+    }
+    if let err = RemoteAttachmentCore.validateSet(
+      sizes: [session.sizeBytes], channel: channel) {
+      throw AppError("invalid_params: \(err)")
     }
     guard session.receivedChunks.count == session.totalChunks else {
       throw AppError(
@@ -690,26 +710,30 @@ extension AppController {
   /// everything else stays a localPath P1 attachment (protocol
   /// channel). Throws with an explicit reason — never silently drops.
   func resolveRemoteAttachments(
-    deviceId: String, uploadIds: [String]
+    deviceId: String, uploadIds: [String],
+    channel: RemoteAttachmentCore.Channel
   ) throws -> [GroupChatAttachment] {
-    guard uploadIds.count <= RemoteAttachmentCore.maxCount else {
-      throw AppError("invalid_params: 单条消息最多附带 4 个附件")
-    }
     guard Set(uploadIds).count == uploadIds.count else {
       throw AppError("invalid_params: 附件重复")
     }
-    var out: [GroupChatAttachment] = []
-    var total = 0
+    var resolved: [GroupChatAttachment] = []
     for uploadId in uploadIds {
       let key = remoteUploadKey(deviceId: deviceId, uploadId: uploadId)
       guard let session = remoteUploadSessions[key],
             let att = session.readyAttachment else {
         throw AppError("attachment_not_ready: 附件尚未上传完成或已过期，请重新上传")
       }
-      total += att.sizeBytes ?? 0
-      guard total <= RemoteAttachmentCore.maxTotalBytes else {
-        throw AppError("invalid_params: 附件总大小超过 16MB 上限")
-      }
+      resolved.append(att)
+    }
+    // Whole-set check against the send frame's channel: LAN count
+    // only; relay count + 50MB each + 100MB total. This also stops
+    // LAN-uploaded large files being sent after switching to relay.
+    if let err = RemoteAttachmentCore.validateSet(
+      sizes: resolved.map { $0.sizeBytes ?? 0 }, channel: channel) {
+      throw AppError("invalid_params: \(err)")
+    }
+    var out: [GroupChatAttachment] = []
+    for att in resolved {
       if att.effectiveKind == "image",
          (att.sizeBytes ?? 0) <= P1_ATTACH_INLINE_MAX_BYTES,
          let path = att.localPath,

@@ -156,7 +156,7 @@ final class DispatchApiServer: @unchecked Sendable {
       switch (req.method, req.path) {
       case ("GET", "/health"):
         respond(conn, status: 200, obj: ["ok": true, "service": "switcher-dispatch", "port": listenPort,
-                                         "version": "1.13.9",
+                                         "version": "1.13.10",
                                          "readOnly": ["sessions", "messages"]])
       case ("GET", "/sessions"), ("GET", "/chats"):
         guard let onSessions else { throw AppError("sessions unavailable") }

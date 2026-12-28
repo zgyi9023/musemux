@@ -26,10 +26,13 @@ import org.museswitcher.android.data.remote.accountPageApprovalBlockedMessage
 import org.museswitcher.android.data.remote.remoteConfirmationCanDecide
 import org.museswitcher.android.data.remote.remoteConfirmationKindLabel
 import org.museswitcher.android.data.remote.remoteGroupTargets
+import org.museswitcher.android.data.remote.RemoteAttachmentChannel
 import org.museswitcher.android.data.remote.RemoteAttachmentLimits
 import org.museswitcher.android.data.remote.remoteAttachmentChunkCount
 import org.museswitcher.android.data.remote.remoteAttachmentMime
 import org.museswitcher.android.data.remote.remoteAttachmentRejection
+import org.museswitcher.android.data.remote.remoteAttachmentSetRejection
+import org.museswitcher.android.data.remote.remoteLargeFileHint
 import org.museswitcher.android.data.remote.remoteImageNeedsCompression
 
 /** Remote-host UI helpers: @targets, mention picker, LAN pairing, modes. */
@@ -420,24 +423,110 @@ class RemoteUiTest {
 
     @Test
     fun remoteAttachmentLimits() {
+        val mb = 1024L * 1024
+        assertEquals(10, RemoteAttachmentLimits.MAX_COUNT)
         assertNull(remoteAttachmentRejection("a.jpg", 1024, 0, 0))
         assertTrue(remoteAttachmentRejection("a.jpg", 0, 0, 0) != null)
-        assertTrue(
+        // Relay boundaries: 50MB single, 100MB total, 10 files.
+        assertNull(
             remoteAttachmentRejection(
-                "a.jpg", RemoteAttachmentLimits.MAX_SINGLE_BYTES + 1, 0, 0,
-            ) != null,
+                "a.mp4", RemoteAttachmentLimits.RELAY_MAX_SINGLE_BYTES, 0, 0,
+                channel = RemoteAttachmentChannel.RELAY,
+            ),
         )
         assertTrue(
             remoteAttachmentRejection(
-                "a.jpg", 2L * 1024 * 1024, 1, 15L * 1024 * 1024,
+                "a.mp4", RemoteAttachmentLimits.RELAY_MAX_SINGLE_BYTES + 1, 0, 0,
+                channel = RemoteAttachmentChannel.RELAY,
+            )!!.contains("局域网"),
+        )
+        assertNull(
+            remoteAttachmentRejection(
+                "a.mp4", 50 * mb, 1, 50 * mb,
+                channel = RemoteAttachmentChannel.RELAY,
+            ),
+        )
+        assertTrue(
+            remoteAttachmentRejection(
+                "a.mp4", 50 * mb, 1, 50 * mb + 1,
+                channel = RemoteAttachmentChannel.RELAY,
             ) != null,
         )
         assertTrue(
             remoteAttachmentRejection(
                 "a.jpg", 1024, RemoteAttachmentLimits.MAX_COUNT, 0,
+                channel = RemoteAttachmentChannel.RELAY,
+            ) != null,
+        )
+        // LAN: no size cap at all, count + type rules still apply.
+        assertNull(
+            remoteAttachmentRejection(
+                "a.mp4", 25 * mb, 0, 0,
+                channel = RemoteAttachmentChannel.LAN,
+            ),
+        )
+        assertNull(
+            remoteAttachmentRejection(
+                "a.mp4", 3L * 1024 * mb, 9, 5L * 1024 * mb,
+                channel = RemoteAttachmentChannel.LAN,
+            ),
+        )
+        assertTrue(
+            remoteAttachmentRejection(
+                "a.jpg", 1024, RemoteAttachmentLimits.MAX_COUNT, 0,
+                channel = RemoteAttachmentChannel.LAN,
+            ) != null,
+        )
+        assertTrue(
+            remoteAttachmentRejection(
+                "a.exe", 25 * mb, 0, 0,
+                channel = RemoteAttachmentChannel.LAN,
             ) != null,
         )
         assertTrue(remoteAttachmentRejection("a.exe", 1024, 0, 0) != null)
+        // Whole-set check at send time (channel may have switched).
+        assertNull(
+            remoteAttachmentSetRejection(
+                listOf(500 * mb, 500 * mb), RemoteAttachmentChannel.LAN,
+            ),
+        )
+        assertNull(
+            remoteAttachmentSetRejection(
+                listOf(50 * mb, 50 * mb), RemoteAttachmentChannel.RELAY,
+            ),
+        )
+        assertTrue(
+            remoteAttachmentSetRejection(
+                listOf(50 * mb, 50 * mb, 1), RemoteAttachmentChannel.RELAY,
+            ) != null,
+        )
+        assertTrue(
+            remoteAttachmentSetRejection(
+                List(11) { 1024L }, RemoteAttachmentChannel.LAN,
+            ) != null,
+        )
+        // Large-file hint is non-blocking wording only.
+        assertNull(remoteLargeFileHint(1024, RemoteAttachmentChannel.LAN))
+        assertTrue(
+            remoteLargeFileHint(25 * mb + 1, RemoteAttachmentChannel.LAN)!!
+                .contains("不限制大小"),
+        )
+        assertTrue(
+            remoteLargeFileHint(25 * mb + 1, RemoteAttachmentChannel.RELAY)!!
+                .contains("流量"),
+        )
+        assertEquals(
+            RemoteAttachmentChannel.LAN,
+            RemoteAttachmentChannel.fromTransport("lan"),
+        )
+        assertEquals(
+            RemoteAttachmentChannel.RELAY,
+            RemoteAttachmentChannel.fromTransport("relay"),
+        )
+        assertEquals(
+            RemoteAttachmentChannel.RELAY,
+            RemoteAttachmentChannel.fromTransport(null),
+        )
     }
 
     @Test
@@ -457,8 +546,14 @@ class RemoteUiTest {
             ),
         )
         assertEquals(
-            54,
-            remoteAttachmentChunkCount(RemoteAttachmentLimits.MAX_SINGLE_BYTES),
+            267,
+            remoteAttachmentChunkCount(
+                RemoteAttachmentLimits.RELAY_MAX_SINGLE_BYTES,
+            ),
+        )
+        assertEquals(
+            134,
+            remoteAttachmentChunkCount(25L * 1024 * 1024),
         )
     }
 

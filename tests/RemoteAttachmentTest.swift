@@ -1,6 +1,6 @@
 import Foundation
 
-// 1.13.9 remote attachment core tests (pure logic, no I/O):
+// Remote attachment core tests (pure logic, no I/O; channel-aware limits 1.13.10):
 // limits, type allowlist, chunk math and magic-byte sniffing.
 // Compile:
 //   swiftc -O macos/Sources/Models.swift macos/Sources/CookieAndCrypto.swift \
@@ -21,10 +21,18 @@ struct RemoteAttachmentTest {
   static func main() {
     typealias C = RemoteAttachmentCore
 
-    check("limits", C.maxCount == 4
-      && C.maxSingleBytes == 10 * 1024 * 1024
-      && C.maxTotalBytes == 16 * 1024 * 1024
+    check("limits", C.maxCount == 10
+      && C.relayMaxSingleBytes == 50 * 1024 * 1024
+      && C.relayMaxTotalBytes == 100 * 1024 * 1024
       && C.chunkBytes == 192 * 1024)
+    check("lan limits unlimited",
+      C.limits(for: .lan).maxCount == 10
+        && C.limits(for: .lan).maxSingleBytes == nil
+        && C.limits(for: .lan).maxTotalBytes == nil)
+    check("relay limits",
+      C.limits(for: .relay).maxCount == 10
+        && C.limits(for: .relay).maxSingleBytes == 50 * 1024 * 1024
+        && C.limits(for: .relay).maxTotalBytes == 100 * 1024 * 1024)
     check("chunk frame fits relay cap",
       C.chunkBytes * 4 / 3 < 512 * 1024)
 
@@ -42,13 +50,74 @@ struct RemoteAttachmentTest {
       C.validateDeclaration(name: "photo.jpg", sizeBytes: 1024) == nil)
     check("empty refused",
       C.validateDeclaration(name: "photo.jpg", sizeBytes: 0) != nil)
-    check("single over limit refused",
+    check("empty refused on lan",
       C.validateDeclaration(
-        name: "photo.jpg", sizeBytes: C.maxSingleBytes + 1) != nil)
-    check("total over limit refused",
+        name: "photo.jpg", sizeBytes: 0, channel: .lan) != nil)
+    // LAN: oversized declarations pass (no single/total cap).
+    check("lan 25MB declaration passes",
       C.validateDeclaration(
-        name: "photo.jpg", sizeBytes: 2 * 1024 * 1024,
-        existingTotalBytes: 15 * 1024 * 1024) != nil)
+        name: "clip.mp4", sizeBytes: 25 * 1024 * 1024,
+        channel: .lan) == nil)
+    check("lan huge declaration passes",
+      C.validateDeclaration(
+        name: "clip.mp4", sizeBytes: 3 * 1024 * 1024 * 1024,
+        existingTotalBytes: 5 * 1024 * 1024 * 1024,
+        channel: .lan) == nil)
+    check("lan type allowlist still applies",
+      C.validateDeclaration(
+        name: "evil.exe", sizeBytes: 25 * 1024 * 1024,
+        channel: .lan) != nil)
+    // Relay: 50MB single / 100MB total boundaries.
+    check("relay 50MB exactly passes",
+      C.validateDeclaration(
+        name: "clip.mp4", sizeBytes: C.relayMaxSingleBytes,
+        channel: .relay) == nil)
+    check("relay single over limit refused",
+      C.validateDeclaration(
+        name: "photo.jpg", sizeBytes: C.relayMaxSingleBytes + 1,
+        channel: .relay) != nil)
+    check("relay total exactly 100MB passes",
+      C.validateDeclaration(
+        name: "clip.mp4", sizeBytes: 50 * 1024 * 1024,
+        existingTotalBytes: 50 * 1024 * 1024,
+        channel: .relay) == nil)
+    check("relay total over limit refused",
+      C.validateDeclaration(
+        name: "clip.mp4", sizeBytes: 50 * 1024 * 1024,
+        existingTotalBytes: 50 * 1024 * 1024 + 1,
+        channel: .relay) != nil)
+    check("relay refusal suggests lan",
+      C.validateDeclaration(
+        name: "clip.mp4", sizeBytes: C.relayMaxSingleBytes + 1,
+        channel: .relay)?.contains("局域网") == true)
+    // Whole-set validation (resolve time, send channel governs).
+    check("lan set 10 huge passes",
+      C.validateSet(
+        sizes: Array(repeating: 500 * 1024 * 1024, count: 10),
+        channel: .lan) == nil)
+    check("lan set 11 refused",
+      C.validateSet(
+        sizes: Array(repeating: 1024, count: 11),
+        channel: .lan) != nil)
+    check("relay set 10 small passes",
+      C.validateSet(
+        sizes: Array(repeating: 1024, count: 10),
+        channel: .relay) == nil)
+    check("relay set 11 refused",
+      C.validateSet(
+        sizes: Array(repeating: 1024, count: 11),
+        channel: .relay) != nil)
+    check("relay set 2x50MB passes",
+      C.validateSet(
+        sizes: [50 * 1024 * 1024, 50 * 1024 * 1024],
+        channel: .relay) == nil)
+    check("relay set over total refused",
+      C.validateSet(
+        sizes: [50 * 1024 * 1024, 50 * 1024 * 1024, 1],
+        channel: .relay) != nil)
+    check("relay set single over refused",
+      C.validateSet(
+        sizes: [C.relayMaxSingleBytes + 1], channel: .relay) != nil)
     check("path name refused",
       C.validateDeclaration(name: "../evil.png", sizeBytes: 10) != nil)
     check("slash name refused",
@@ -57,8 +126,10 @@ struct RemoteAttachmentTest {
     check("chunk count 1", C.chunkCount(sizeBytes: 1) == 1)
     check("chunk count exact", C.chunkCount(sizeBytes: C.chunkBytes) == 1)
     check("chunk count spill", C.chunkCount(sizeBytes: C.chunkBytes + 1) == 2)
-    check("chunk count 10MB",
-      C.chunkCount(sizeBytes: C.maxSingleBytes) == 54)
+    check("chunk count 50MB",
+      C.chunkCount(sizeBytes: C.relayMaxSingleBytes) == 267)
+    check("chunk count 25MB",
+      C.chunkCount(sizeBytes: 25 * 1024 * 1024) == 134)
     check("last chunk size",
       C.expectedChunkBytes(sizeBytes: C.chunkBytes + 5, index: 1) == 5)
     check("chunk index oob",

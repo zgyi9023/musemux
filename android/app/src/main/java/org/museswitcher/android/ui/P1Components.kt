@@ -112,9 +112,14 @@ suspend fun intakeAttachment(
         }
         ArtifactStore.restrictFile(dest)
         val size = dest.length()
-        require(size > 0) { "所选文件为空：$name" }
-        require(size <= 200L * 1024 * 1024) { "附件超过 200MB 上限：$name" }
-        val sha = CheckpointStore.sha256Hex(dest.readBytes())
+        if (size <= 0) {
+            dest.delete()
+            throw IllegalStateException("所选文件为空：$name")
+        }
+        // 1.13.10: phone-local attachments have no size cap (count
+        // cap stays in the composers/validateAttachmentSet); the
+        // official page may still reject oversized files at send.
+        val sha = CheckpointStore.sha256Hex(dest)
         val dataUrl = if (kind == "image" && size <= ATTACH_INLINE_MAX_BYTES) {
             "data:$mime;base64," + Base64.encodeToString(dest.readBytes(), Base64.NO_WRAP)
         } else {

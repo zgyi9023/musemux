@@ -439,7 +439,8 @@ class GroupDispatcher(
     }
 
     /**
-     * P1 attachment validation: image/video/file, <=4, <=200MB total.
+     * P1 attachment validation: image/video/file, <=4, no size cap
+     * (1.13.10 phone-local rule; platform may still reject).
      * Small images may ride inline as data URLs; large/video/file must
      * carry a device-local path (dataUrl="") for chunked protocol
      * upload. Invalid items are dropped only when they carry neither a
@@ -689,7 +690,7 @@ class GroupDispatcher(
         data class Reply(val text: String) : TurnOutcome
         /** Turn resolved without a reply (approval suspended / needs_auth / error). */
         data class Handled(val failKind: String?) : TurnOutcome
-        object FallbackDom : TurnOutcome
+        data class FallbackDom(val reason: String? = null) : TurnOutcome
     }
 
     /**
@@ -734,15 +735,19 @@ class GroupDispatcher(
                 )) {
                     is TurnOutcome.Reply -> return@withLock member to outcome.text
                     is TurnOutcome.Handled -> return@withLock null
-                    TurnOutcome.FallbackDom -> {
+                    is TurnOutcome.FallbackDom -> {
                         // P1: large/video/file attachments cannot go
                         // through DOM; fail explicitly instead of
-                        // silently sending text-only.
+                        // silently sending text-only. The platform
+                        // reason (e.g. official size limit) is shown.
                         if (attachments.any { it.needsProtocol }) {
+                            val detail = outcome.reason
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { "（平台返回：${it.take(300)}）" } ?: ""
                             updateMsg(groupId, msgId, persist = true) {
                                 it.copy(
                                     status = "error",
-                                    error = "协议通道发送失败，且大文件/视频附件无法经 DOM 通道发送，本条未发送（未自动降级以防附件丢失），请稍后重试",
+                                    error = "协议通道发送失败$detail，且大文件/视频附件无法经 DOM 通道发送，本条未发送（未自动降级以防附件丢失），请稍后重试",
                                     channel = "protocol",
                                     model = MUSE_DEFAULT_MODEL_LABEL,
                                 )
@@ -937,7 +942,7 @@ class GroupDispatcher(
         attachments: List<GroupChatAttachment>,
         expectedGen: Int,
     ): TurnOutcome {
-        val g = group(groupId) ?: return TurnOutcome.FallbackDom
+        val g = group(groupId) ?: return TurnOutcome.FallbackDom()
         val otherNames = stateAccess.snapshot().groupChats
             .filter { it.id != groupId }.map { it.name }
         val title = protocolSessionTitle(g, otherNames)
@@ -971,7 +976,7 @@ class GroupDispatcher(
                             // different bytes than the message records.
                             val expected = att.sha256
                             if (!expected.isNullOrBlank()) {
-                                val actual = CheckpointStore.sha256Hex(dest.readBytes())
+                                val actual = CheckpointStore.sha256Hex(dest)
                                 require(actual.equals(expected, ignoreCase = true)) {
                                     "附件哈希校验失败（${att.name ?: destName}），文件可能已损坏，未发送"
                                 }
@@ -1177,11 +1182,13 @@ class GroupDispatcher(
                     ProtocolDecision.FALLBACK_DOM -> {
                         circuitRecordFailure(member.key.id)
                         checkpointStore.delete(msgId)
-                        return TurnOutcome.FallbackDom
+                        return TurnOutcome.FallbackDom(
+                            res.json?.get("error")?.jsonPrimitive?.contentOrNull,
+                        )
                     }
                 }
             }
-            return TurnOutcome.FallbackDom
+            return TurnOutcome.FallbackDom()
         } finally {
             runCatching { attachDir.deleteRecursively() }
             runCatching { mediaDir.deleteRecursively() }

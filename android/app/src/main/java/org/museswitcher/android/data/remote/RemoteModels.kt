@@ -876,20 +876,46 @@ fun normalizePickedGroupMembers(members: List<String>): List<String> =
     members.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
 // ---------------------------------------------------------------------------
-// 1.13.9 remote attachments (phone -> Mac). Limits mirror the Mac
-// RemoteAttachmentCore exactly; the Mac re-validates everything, so
-// these client checks exist for fast, clear rejection before upload.
+// Remote attachments (phone -> Mac), channel-aware limits (1.13.10).
+// LAN direct: no per-file/total size cap, max 10 files. Public
+// relay: max 10 files, 50MB each, 100MB total. Limits mirror the
+// Mac RemoteAttachmentCore exactly; the Mac re-validates everything
+// against the channel the frame actually arrived on (never a client
+// declaration), so these checks exist for fast, clear rejection
+// before upload. Unknown transport defaults to relay (stricter).
 // ---------------------------------------------------------------------------
 
+enum class RemoteAttachmentChannel {
+    LAN, RELAY;
+
+    companion object {
+        fun fromTransport(transport: String?): RemoteAttachmentChannel =
+            if (transport == "lan") LAN else RELAY
+    }
+}
+
 object RemoteAttachmentLimits {
-    const val MAX_COUNT = 4
-    const val MAX_SINGLE_BYTES = 10L * 1024 * 1024
-    const val MAX_TOTAL_BYTES = 16L * 1024 * 1024
+    const val MAX_COUNT = 10
+    const val RELAY_MAX_SINGLE_BYTES = 50L * 1024 * 1024
+    const val RELAY_MAX_TOTAL_BYTES = 100L * 1024 * 1024
     const val CHUNK_BYTES = 192 * 1024
+    /** Above this total the UI hints at transfer time/data use
+     *  (non-blocking, both channels). */
+    const val LARGE_FILE_HINT_BYTES = 25L * 1024 * 1024
     /** Images larger than this (or wider than 2048px) are compressed
      *  when the 大图压缩 toggle is on. */
     const val COMPRESS_THRESHOLD_BYTES = 1536L * 1024
     const val COMPRESS_MAX_DIMENSION = 2048
+
+    /** Null = unlimited (LAN). */
+    fun maxSingleBytes(channel: RemoteAttachmentChannel): Long? =
+        if (channel == RemoteAttachmentChannel.LAN) null
+        else RELAY_MAX_SINGLE_BYTES
+
+    /** Null = unlimited (LAN). */
+    fun maxTotalBytes(channel: RemoteAttachmentChannel): Long? =
+        if (channel == RemoteAttachmentChannel.LAN) null
+        else RELAY_MAX_TOTAL_BYTES
 }
 
 /** Extension -> canonical MIME allowlist (mirror of Mac). */
@@ -929,6 +955,7 @@ fun remoteAttachmentRejection(
     existingCount: Int,
     existingTotalBytes: Long,
     isEn: Boolean = false,
+    channel: RemoteAttachmentChannel = RemoteAttachmentChannel.RELAY,
 ): String? {
     if (existingCount >= RemoteAttachmentLimits.MAX_COUNT) {
         return if (isEn) "Max ${RemoteAttachmentLimits.MAX_COUNT} attachments per message"
@@ -946,18 +973,91 @@ fun remoteAttachmentRejection(
     if (sizeBytes <= 0) {
         return if (isEn) "File is empty: $name" else "所选文件为空：$name"
     }
-    if (sizeBytes > RemoteAttachmentLimits.MAX_SINGLE_BYTES) {
+    val maxSingle = RemoteAttachmentLimits.maxSingleBytes(channel)
+    if (maxSingle != null && sizeBytes > maxSingle) {
         return if (isEn) {
-            "Over the 10MB per-file limit: $name (enable image compression for large photos)"
+            "Over the relay 50MB per-file limit: $name " +
+                "(compress large photos, or switch to LAN direct — no size limit)"
         } else {
-            "附件超过单文件 10MB 上限：$name（大图可开启「大图压缩」后重试）"
+            "附件超过中继单文件 50MB 上限：$name" +
+                "（大图可开启「大图压缩」，或切到局域网直连发送，局域网不限制大小）"
         }
     }
-    if (existingTotalBytes + sizeBytes > RemoteAttachmentLimits.MAX_TOTAL_BYTES) {
-        return if (isEn) "Attachments exceed the 16MB total limit"
-        else "附件总大小超过 16MB 上限，请减少数量或压缩大图"
+    val maxTotal = RemoteAttachmentLimits.maxTotalBytes(channel)
+    if (maxTotal != null &&
+        (existingTotalBytes < 0 || sizeBytes > maxTotal - existingTotalBytes)
+    ) {
+        return if (isEn) {
+            "Attachments exceed the relay 100MB total limit " +
+                "(switch to LAN direct for large files — no size limit)"
+        } else {
+            "附件总大小超过中继 100MB 上限，请减少数量、压缩大图，" +
+                "或切到局域网直连发送（局域网不限制大小）"
+        }
     }
     return null
+}
+
+/** Whole-set rejection at send/upload time (channel may have
+ *  switched since the files were picked). Null = may send. */
+fun remoteAttachmentSetRejection(
+    sizes: List<Long>,
+    channel: RemoteAttachmentChannel,
+    isEn: Boolean = false,
+): String? {
+    if (sizes.size > RemoteAttachmentLimits.MAX_COUNT) {
+        return if (isEn) "Max ${RemoteAttachmentLimits.MAX_COUNT} attachments per message"
+        else "单条消息最多附带 ${RemoteAttachmentLimits.MAX_COUNT} 个附件"
+    }
+    val maxSingle = RemoteAttachmentLimits.maxSingleBytes(channel)
+    if (maxSingle != null && sizes.any { it > maxSingle }) {
+        return if (isEn) {
+            "An attachment exceeds the relay 50MB per-file limit " +
+                "(switch to LAN direct — no size limit)"
+        } else {
+            "附件超过中继单文件 50MB 上限（请切到局域网直连发送，局域网不限制大小）"
+        }
+    }
+    val maxTotal = RemoteAttachmentLimits.maxTotalBytes(channel)
+    if (maxTotal != null) {
+        var total = 0L
+        for (size in sizes) {
+            if (size < 0 || size > maxTotal - total) {
+                return if (isEn) {
+                    "Attachments exceed the relay 100MB total limit " +
+                        "(switch to LAN direct — no size limit)"
+                } else {
+                    "附件总大小超过中继 100MB 上限（请切到局域网直连发送，局域网不限制大小）"
+                }
+            }
+            total += size
+        }
+    }
+    return null
+}
+
+/** Non-blocking large-file hint (transfer time / data use), or
+ *  null for ordinary sizes. Shown on both channels; LAN wording
+ *  makes clear size itself is not limited there. */
+fun remoteLargeFileHint(
+    totalBytes: Long,
+    channel: RemoteAttachmentChannel,
+    isEn: Boolean = false,
+): String? {
+    if (totalBytes <= RemoteAttachmentLimits.LARGE_FILE_HINT_BYTES) return null
+    val mb = "%.0fMB".format(totalBytes / 1024.0 / 1024.0)
+    return when {
+        channel == RemoteAttachmentChannel.LAN && isEn ->
+            "Large attachments ($mb): LAN direct has no size limit, " +
+                "but transfer may take a while"
+        channel == RemoteAttachmentChannel.LAN ->
+            "附件较大（$mb）：局域网直连不限制大小，但传输可能耗时，请保持同一网络"
+        isEn ->
+            "Large attachments ($mb) over the relay may take a while " +
+                "and use data; LAN direct has no size limit"
+        else ->
+            "附件较大（$mb）：经中继传输可能耗时并消耗流量；切到局域网直连不限制大小"
+    }
 }
 
 fun remoteAttachmentChunkCount(sizeBytes: Long): Int =

@@ -62,12 +62,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.museswitcher.android.data.remote.REMOTE_ATTACHMENT_TYPES
+import org.museswitcher.android.data.remote.RemoteAttachmentChannel
 import org.museswitcher.android.data.remote.RemoteAttachmentDraft
 import org.museswitcher.android.data.remote.RemoteAttachmentLimits
 import org.museswitcher.android.data.remote.RemoteAttachmentProgress
 import org.museswitcher.android.data.remote.remoteAttachmentKind
 import org.museswitcher.android.data.remote.remoteAttachmentMime
 import org.museswitcher.android.data.remote.remoteAttachmentRejection
+import org.museswitcher.android.data.remote.remoteLargeFileHint
 import org.museswitcher.android.data.remote.remoteImageNeedsCompression
 
 /**
@@ -215,6 +217,7 @@ suspend fun prepareRemoteAttachment(
     existingCount: Int,
     existingTotalBytes: Long,
     isEn: Boolean,
+    channel: RemoteAttachmentChannel = RemoteAttachmentChannel.RELAY,
 ): Result<RemoteAttachmentDraft> = withContext(Dispatchers.IO) {
     runCatching {
         val (queriedName, queriedSize) = queryDisplayNameAndSize(context, uri)
@@ -276,12 +279,14 @@ suspend fun prepareRemoteAttachment(
             // Fast rejection when the provider reports a size.
             if (originalSize > 0) {
                 remoteAttachmentRejection(
-                    rawName, originalSize, existingCount, existingTotalBytes, isEn,
+                    rawName, originalSize, existingCount, existingTotalBytes,
+                    isEn, channel,
                 )?.let { throw IllegalStateException(it) }
             } else if (remoteAttachmentMime(rawName) == null) {
                 throw IllegalStateException(
                     remoteAttachmentRejection(
-                        rawName, 1, existingCount, existingTotalBytes, isEn,
+                        rawName, 1, existingCount, existingTotalBytes,
+                        isEn, channel,
                     ) ?: "不支持的附件类型：$rawName",
                 )
             }
@@ -302,13 +307,16 @@ suspend fun prepareRemoteAttachment(
                             val n = ins.read(buffer)
                             if (n < 0) break
                             copied += n
-                            if (copied > RemoteAttachmentLimits.MAX_SINGLE_BYTES) {
+                            val maxSingle =
+                                RemoteAttachmentLimits.maxSingleBytes(channel)
+                            if (maxSingle != null && copied > maxSingle) {
                                 throw IllegalStateException(
                                     if (isEn) {
-                                        "Over the 10MB per-file limit: $rawName"
+                                        "Over the relay 50MB per-file limit: $rawName " +
+                                            "(switch to LAN direct — no size limit)"
                                     } else {
-                                        "附件超过单文件 10MB 上限：$rawName" +
-                                            "（大图可开启「大图压缩」后重试）"
+                                        "附件超过中继单文件 50MB 上限：$rawName" +
+                                            "（大图可开启「大图压缩」，或切到局域网直连发送）"
                                     },
                                 )
                             }
@@ -324,7 +332,7 @@ suspend fun prepareRemoteAttachment(
 
         val size = dest.length()
         remoteAttachmentRejection(
-            name, size, existingCount, existingTotalBytes, isEn,
+            name, size, existingCount, existingTotalBytes, isEn, channel,
         )?.let {
             dest.delete()
             throw IllegalStateException(it)
@@ -351,7 +359,8 @@ suspend fun prepareRemoteAttachment(
 private fun formatRemoteBytes(bytes: Long): String = when {
     bytes < 1024 -> "${bytes}B"
     bytes < 1024 * 1024 -> "%.1fKB".format(bytes / 1024.0)
-    else -> "%.1fMB".format(bytes / 1024.0 / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1fMB".format(bytes / 1024.0 / 1024.0)
+    else -> "%.2fGB".format(bytes / 1024.0 / 1024.0 / 1024.0)
 }
 
 /**
@@ -366,15 +375,22 @@ fun RemoteAttachmentTray(
     enabled: Boolean,
     onShowMessage: (String) -> Unit,
     onRemoveDraft: (RemoteAttachmentDraft) -> Unit = {},
+    transport: String = "relay",
 ) {
+    val channel = RemoteAttachmentChannel.fromTransport(transport)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showPickerChoice by remember { mutableStateOf(false) }
+    // Persistent inline rejection reason: a snackbar alone can be
+    // missed (or queued behind another message), and an over-limit
+    // pick must always explain itself next to the attachment entry.
+    var intakeError by remember { mutableStateOf<String?>(null) }
 
     fun intake(uris: List<Uri>) {
         if (uris.isEmpty()) return
         scope.launch {
             state.preparing = true
+            intakeError = null
             try {
                 for (uri in uris) {
                     val result = prepareRemoteAttachment(
@@ -384,14 +400,15 @@ fun RemoteAttachmentTray(
                         existingCount = state.drafts.size,
                         existingTotalBytes = state.totalBytes,
                         isEn = isEn,
+                        channel = channel,
                     )
                     result
                         .onSuccess { state.add(it) }
                         .onFailure {
-                            onShowMessage(
-                                it.message
-                                    ?: AppLang.bi(isEn, "附件读取失败", "Attachment failed"),
-                            )
+                            val reason = it.message
+                                ?: AppLang.bi(isEn, "附件读取失败", "Attachment failed")
+                            intakeError = reason
+                            onShowMessage(reason)
                         }
                 }
             } finally {
@@ -416,15 +433,31 @@ fun RemoteAttachmentTray(
             text = {
                 Column {
                     Text(
-                        AppLang.bi(
-                            isEn,
-                            "最多 ${RemoteAttachmentLimits.MAX_COUNT} 个，单文件 ≤10MB，" +
-                                "总计 ≤16MB。经绑定设备加密通道分片传到 Mac 后随消息发出；" +
-                                "可执行文件/脚本/安装包会被拒绝。",
-                            "Up to ${RemoteAttachmentLimits.MAX_COUNT} files, ≤10MB each, " +
-                                "≤16MB total. Sent to the Mac over the bound-device " +
-                                "encrypted channel; executables/scripts are refused.",
-                        ),
+                        if (channel == RemoteAttachmentChannel.LAN) {
+                            AppLang.bi(
+                                isEn,
+                                "当前局域网直连：最多 ${RemoteAttachmentLimits.MAX_COUNT} 个，" +
+                                    "单文件与总大小不限制（大文件传输可能耗时）。" +
+                                    "经绑定设备加密通道分片传到 Mac 后随消息发出；" +
+                                    "可执行文件/脚本/安装包会被拒绝。",
+                                "LAN direct: up to ${RemoteAttachmentLimits.MAX_COUNT} files, " +
+                                    "no per-file or total size limit (large files may " +
+                                    "take a while). Sent to the Mac over the bound-device " +
+                                    "encrypted channel; executables/scripts are refused.",
+                            )
+                        } else {
+                            AppLang.bi(
+                                isEn,
+                                "当前公网中继：最多 ${RemoteAttachmentLimits.MAX_COUNT} 个，" +
+                                    "单文件 ≤50MB、总计 ≤100MB；切到局域网直连则不限制大小。" +
+                                    "经绑定设备加密通道分片传到 Mac 后随消息发出；" +
+                                    "可执行文件/脚本/安装包会被拒绝。",
+                                "Relay: up to ${RemoteAttachmentLimits.MAX_COUNT} files, " +
+                                    "≤50MB each, ≤100MB total; LAN direct has no size " +
+                                    "limit. Sent to the Mac over the bound-device " +
+                                    "encrypted channel; executables/scripts are refused.",
+                            )
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -442,8 +475,16 @@ fun RemoteAttachmentTray(
                             Text(
                                 AppLang.bi(
                                     isEn,
-                                    "长边缩到 2048px、JPEG 82；关则发原图（超 10MB 拒绝）",
-                                    "Max 2048px, JPEG 82; off sends originals (10MB cap)",
+                                    if (channel == RemoteAttachmentChannel.LAN) {
+                                        "长边缩到 2048px、JPEG 82；关则发原图（局域网不限制大小）"
+                                    } else {
+                                        "长边缩到 2048px、JPEG 82；关则发原图（中继单文件 ≤50MB）"
+                                    },
+                                    if (channel == RemoteAttachmentChannel.LAN) {
+                                        "Max 2048px, JPEG 82; off sends originals (no LAN size limit)"
+                                    } else {
+                                        "Max 2048px, JPEG 82; off sends originals (relay 50MB cap)"
+                                    },
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -508,6 +549,22 @@ fun RemoteAttachmentTray(
                     )
                 }
             }
+        }
+        intakeError?.let { reason ->
+            Text(
+                reason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
+        }
+        remoteLargeFileHint(state.totalBytes, channel, isEn)?.let { hint ->
+            Text(
+                hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
         }
         state.progress?.let { progress ->
             Column(

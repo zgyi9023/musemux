@@ -9,7 +9,9 @@ package org.museswitcher.android.data
 // ---- p1-media ----
 
 const val ATTACH_INLINE_MAX_BYTES = 2L * 1024 * 1024
-const val ATTACH_TOTAL_MAX_BYTES = 200L * 1024 * 1024
+/** Phone-local attachments (1.13.10): count cap retained, but no
+ *  per-file or total size cap. The official page/platform may
+ *  still reject oversized files; that error is surfaced as-is. */
 const val ATTACH_MAX_COUNT = 4
 const val ARTIFACT_BODY_MAX_BYTES = 64L * 1024 * 1024
 
@@ -39,8 +41,7 @@ fun mimeForFileName(name: String): String {
 
 fun validateAttachmentSet(atts: List<GroupChatAttachment>): String? {
     if (atts.size > ATTACH_MAX_COUNT) return "单条消息最多附带 $ATTACH_MAX_COUNT 个附件"
-    val total = atts.sumOf { it.sizeBytes ?: 0 }
-    if (total > ATTACH_TOTAL_MAX_BYTES) return "附件总大小超过 200MB 上限"
+    // No size cap for phone-local attachments (see ATTACH_MAX_COUNT).
     return null
 }
 

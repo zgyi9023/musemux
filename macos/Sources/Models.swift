@@ -528,16 +528,46 @@ struct GroupChatAttachment: Codable, Equatable {
   }
 }
 
-/// 1.13.9 remote (phone -> Mac) attachment limits. Deliberately much
-/// smaller than the Mac-local P1 limits (200MB): every chunk rides an
-/// E2E relay/LAN frame capped at 512KiB, so 192KiB raw chunks keep the
-/// base64 + encryption overhead comfortably inside one frame.
+/// Remote (phone -> Mac) attachment limits, channel-aware (1.13.10).
+/// LAN direct (bound-device E2E over the local network): no per-file
+/// or total size cap, at most 10 files. Public relay: at most 10
+/// files, 50MB each, 100MB total — every chunk rides an E2E frame
+/// capped at 512KiB, so 192KiB raw chunks keep the base64 +
+/// encryption overhead comfortably inside one frame. The channel is
+/// decided by the Mac from the frame source (LAN E2E session vs
+/// relay session), never from a client declaration. Type allowlist,
+/// magic-byte sniffing, sha256 and resumable chunks apply on both.
 enum RemoteAttachmentCore {
-  static let maxCount = 4
-  static let maxSingleBytes = 10 * 1024 * 1024
-  static let maxTotalBytes = 16 * 1024 * 1024
+  enum Channel: String {
+    case lan
+    case relay
+  }
+
+  struct Limits {
+    var maxCount: Int
+    /// nil = unlimited (LAN).
+    var maxSingleBytes: Int?
+    /// nil = unlimited (LAN).
+    var maxTotalBytes: Int?
+  }
+
+  static let maxCount = 10
+  static let relayMaxSingleBytes = 50 * 1024 * 1024
+  static let relayMaxTotalBytes = 100 * 1024 * 1024
   static let chunkBytes = 192 * 1024
   static let sessionTtlMs: Int64 = 30 * 60 * 1000
+
+  static func limits(for channel: Channel) -> Limits {
+    switch channel {
+    case .lan:
+      return Limits(maxCount: maxCount, maxSingleBytes: nil,
+                    maxTotalBytes: nil)
+    case .relay:
+      return Limits(maxCount: maxCount,
+                    maxSingleBytes: relayMaxSingleBytes,
+                    maxTotalBytes: relayMaxTotalBytes)
+    }
+  }
 
   /// Extension -> canonical MIME allowlist. Executables, scripts,
   /// installers and archives-with-code are refused outright; the Mac
@@ -577,7 +607,8 @@ enum RemoteAttachmentCore {
 
   static func chunkCount(sizeBytes: Int) -> Int {
     guard sizeBytes > 0 else { return 0 }
-    return (sizeBytes + chunkBytes - 1) / chunkBytes
+    // Overflow-safe form: LAN sizes are uncapped.
+    return (sizeBytes - 1) / chunkBytes + 1
   }
 
   /// Expected raw byte count of chunk `index` for a file of `sizeBytes`.
@@ -588,10 +619,12 @@ enum RemoteAttachmentCore {
     return chunkBytes
   }
 
-  /// Validate a declared upload (name/size/count context). Returns a
-  /// user-facing error string, or nil when acceptable.
+  /// Validate a declared upload (name/size/count context) against
+  /// the limits of the channel the frame actually arrived on.
+  /// Returns a user-facing error string, or nil when acceptable.
   static func validateDeclaration(
-    name: String, sizeBytes: Int, existingTotalBytes: Int = 0
+    name: String, sizeBytes: Int, existingTotalBytes: Int = 0,
+    channel: Channel = .relay
   ) -> String? {
     let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !clean.isEmpty, clean.count <= 120,
@@ -603,11 +636,38 @@ enum RemoteAttachmentCore {
       return "不支持的附件类型（.\(fileExtension(clean))）：仅支持图片、PDF、文本、Office 文档、zip、常见音视频；可执行文件/脚本/安装包一律拒绝"
     }
     guard sizeBytes > 0 else { return "附件文件为空：\(clean)" }
-    guard sizeBytes <= maxSingleBytes else {
-      return "附件超过单文件 10MB 上限：\(clean)（大图可开启压缩后重试）"
+    let lim = limits(for: channel)
+    if let maxSingle = lim.maxSingleBytes, sizeBytes > maxSingle {
+      return "附件超过中继单文件 50MB 上限：\(clean)（大图可开启压缩，或切到局域网直连发送大文件，局域网不限制大小）"
     }
-    guard existingTotalBytes + sizeBytes <= maxTotalBytes else {
-      return "附件总大小超过 16MB 上限，请减少数量或压缩大图"
+    if let maxTotal = lim.maxTotalBytes,
+       existingTotalBytes < 0 || sizeBytes > maxTotal - existingTotalBytes {
+      return "附件总大小超过中继 100MB 上限，请减少数量、压缩大图，或切到局域网直连发送（局域网不限制大小）"
+    }
+    return nil
+  }
+
+  /// Validate a whole message's attachment set (count + each size +
+  /// total) against the send channel. LAN: count only.
+  static func validateSet(
+    sizes: [Int], channel: Channel
+  ) -> String? {
+    let lim = limits(for: channel)
+    guard sizes.count <= lim.maxCount else {
+      return "单条消息最多附带 \(lim.maxCount) 个附件"
+    }
+    if let maxSingle = lim.maxSingleBytes,
+       sizes.contains(where: { $0 > maxSingle }) {
+      return "附件超过中继单文件 50MB 上限（请切到局域网直连发送大文件，局域网不限制大小）"
+    }
+    if let maxTotal = lim.maxTotalBytes {
+      var total = 0
+      for size in sizes {
+        if size < 0 || size > maxTotal - total {
+          return "附件总大小超过中继 100MB 上限，请减少数量，或切到局域网直连发送（局域网不限制大小）"
+        }
+        total += size
+      }
     }
     return nil
   }

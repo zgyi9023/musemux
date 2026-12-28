@@ -521,9 +521,10 @@ fn build_attachments(paths: &[String]) -> Result<Vec<DirectUploadAttachment>, St
       return Err(format!("附件 {path} 不是普通文件"));
     }
     let size = meta.len() as usize;
-    if size > 200 * 1024 * 1024 {
-      return Err(format!("附件 {path} 超过 200MB 上传上限"));
-    }
+    // 1.13.10: no local size cap on attachments (LAN remote and
+    // phone-local are size-unlimited; relay caps are enforced
+    // before upload). If the official platform rejects a file,
+    // its error propagates to the user as-is.
     let name = std::path::Path::new(path)
       .file_name()
       .map(|s| s.to_string_lossy().to_string())

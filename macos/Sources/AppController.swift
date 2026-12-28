@@ -4708,11 +4708,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return ["canceled": true]
   }
 
-  func validateGroupAttachments(_ raw: [GroupChatAttachment]?) -> [GroupChatAttachment] {
+  /// Mac-local attachments keep the P1 caps (<=4, <=200MB total).
+  /// Remote (phone-uploaded, already channel-validated) attachments
+  /// are exempt from those caps — LAN uploads are size-unlimited and
+  /// a message may carry up to 10 — so the downstream member
+  /// forwarding never re-blocks or silently drops them. Path, size
+  /// and sha256 verification still apply to every item.
+  func validateGroupAttachments(
+    _ raw: [GroupChatAttachment]?, remoteExempt: Bool = false
+  ) -> [GroupChatAttachment] {
     guard let raw, !raw.isEmpty else { return [] }
     var out: [GroupChatAttachment] = []
     var total = 0
-    for item in raw.prefix(P1_ATTACH_MAX_COUNT) {
+    let maxCount = remoteExempt
+      ? RemoteAttachmentCore.maxCount : P1_ATTACH_MAX_COUNT
+    for item in raw.prefix(maxCount) {
       let safeName = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
       // P1 large/video/file attachment: must live under artifacts/ with
       // verified size + sha256 (path traversal guard).
@@ -4722,7 +4732,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               FileManager.default.fileExists(atPath: localPath) else { continue }
         let attrs = try? FileManager.default.attributesOfItem(atPath: localPath)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        guard size > 0, total + size <= P1_ATTACH_TOTAL_MAX_BYTES else { continue }
+        guard size > 0,
+              remoteExempt || total + size <= P1_ATTACH_TOTAL_MAX_BYTES
+        else { continue }
         guard let sha = p1Sha256HexOfFile(URL(fileURLWithPath: localPath)) else { continue }
         if let expected = item.sha256, !expected.isEmpty,
            expected.lowercased() != sha.lowercased() { continue }
@@ -4740,7 +4752,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let mime = item.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let safeMime = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"].contains(mime) ? mime : "image/png"
       let size = item.sizeBytes ?? (item.dataUrl.count * 3 / 4)
-      guard total + size <= P1_ATTACH_TOTAL_MAX_BYTES else { continue }
+      guard remoteExempt || total + size <= P1_ATTACH_TOTAL_MAX_BYTES
+      else { continue }
       total += size
       out.append(GroupChatAttachment(
         id: item.id.isEmpty ? UUID().uuidString.lowercased() : String(item.id.prefix(64)),
@@ -4770,10 +4783,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     autoChannels: [String]?,
     attachments rawAttachments: [GroupChatAttachment]? = nil,
     quote rawQuote: GroupQuoteRef? = nil,
-    discussionRounds rawRounds: Int = 1
+    discussionRounds rawRounds: Int = 1,
+    remoteAttachments: Bool = false
   ) async throws -> ManagerSnapshot {
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { throw AppError("未找到群聊") }
-    let attachments = validateGroupAttachments(rawAttachments)
+    let attachments = validateGroupAttachments(
+      rawAttachments, remoteExempt: remoteAttachments)
+    // Remote attachments must never be silently dropped downstream:
+    // if validation removed any, fail the send explicitly.
+    if remoteAttachments, let rawAttachments,
+       attachments.count != rawAttachments.count {
+      throw AppError("附件校验失败（文件缺失或哈希不符），本条未发送，请重新上传附件后重试")
+    }
     guard !content.isEmpty || !attachments.isEmpty else { throw AppError("发送内容不能为空") }
     let g = store.groupChats[gIdx]
     let eligible = eligibleMembers(for: g)
@@ -5811,12 +5832,16 @@ if st.composer {
           return (reply, nil)
         case .handled(let failKind):
           return (nil, failKind)
-        case .fallbackDom:
+        case .fallbackDom(let reason):
           // P1: large/video/file attachments cannot go through DOM;
           // fail explicitly instead of silently sending text-only.
+          // The platform/sidecar reason (e.g. official size limit)
+          // is reported as-is.
           if attachments.contains(where: { $0.needsProtocol }) {
+            let detail = reason.flatMap { $0.isEmpty ? nil : $0 }
+              .map { "（平台返回：\($0)）" } ?? ""
             updateMsg(groupId: groupId, msgId: msgId, status: "error",
-                      error: .some("协议通道发送失败，且大文件/视频附件无法经 DOM 通道发送，本条未发送（未自动降级以防附件丢失），请稍后重试"),
+                      error: .some("协议通道发送失败\(detail)，且大文件/视频附件无法经 DOM 通道发送，本条未发送（未自动降级以防附件丢失），请稍后重试"),
                       channel: "protocol", persist: true)
             return (nil, nil)
           }
@@ -6896,21 +6921,45 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     "relay.listThreads", "relay.getGroup",
   ]
 
-  private func boundRateLimitOk(deviceId: String, method: String) -> Bool {
+  /// Attachment channel decided from the frame source: a bound
+  /// device inside the LAN E2E session (or the plain LAN endpoint
+  /// for hostInfo) is LAN; every relay caller is relay. A client
+  /// declaration in params is never consulted for limits.
+  private func remoteAttachmentChannel(
+    _ caller: RelayCaller
+  ) -> RemoteAttachmentCore.Channel {
+    switch caller {
+    case .boundDeviceLan, .lan: return .lan
+    case .boundDevice, .legacyRelay: return .relay
+    }
+  }
+
+  private func boundRateLimitOk(
+    deviceId: String, method: String,
+    channel: RemoteAttachmentCore.Channel = .relay
+  ) -> Bool {
     let now = nowMs()
     // 1.12.0: the remote-host UI polls getChat/getGroup every few
     // seconds while a reply streams, so read-only methods get a
     // larger budget; writes stay tight and message-sending methods
     // (dispatch/sendChat/sendGroup) are capped separately.
     let isRead = Self.boundReadOnlyMethods.contains(method)
-    // Attachment chunks: 16MB total / 192KiB = ~86 frames per message;
-    // budget retries + polling without opening a flood path (the
-    // per-session size caps bound the actual bytes).
-    let limit = method == "relay.attachmentChunk" ? 600
+    // Attachment chunks (192KiB each): relay allows 100MB total
+    // (~534 chunks) per message, LAN is size-unlimited, so the chunk
+    // budget is channel-aware and sized to never throttle a
+    // legitimate upload mid-file (sequential RPCs stay far below
+    // this; it only bounds a flooding bound device).
+    let isChunk = method == "relay.attachmentChunk"
+    let limit = isChunk
+      ? (channel == .lan ? 6000 : 2000)
       : isRead ? 240 : 60
-    var stamps = (boundRpcTimestamps[deviceId] ?? []).filter { now - $0 < 60_000 }
+    // Chunk frames use their own bucket: a large upload (hundreds of
+    // chunks) must not starve the phone's polling/send RPCs for the
+    // following minute, and vice versa.
+    let bucketKey = isChunk ? deviceId + "|chunk" : deviceId
+    var stamps = (boundRpcTimestamps[bucketKey] ?? []).filter { now - $0 < 60_000 }
     guard stamps.count < limit else {
-      boundRpcTimestamps[deviceId] = stamps
+      boundRpcTimestamps[bucketKey] = stamps
       return false
     }
     if method == "relay.dispatch" || method == "relay.sendChat"
@@ -6925,7 +6974,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
       boundDispatchTimestamps[deviceId] = dispatchStamps
     }
     stamps.append(now)
-    boundRpcTimestamps[deviceId] = stamps
+    boundRpcTimestamps[bucketKey] = stamps
     return true
   }
 
@@ -7919,15 +7968,20 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
   ) async -> (ok: Bool, data: Any?, error: String?) {
     switch method {
     case "relay.hostInfo":
+      // Limits for the channel this very frame arrived on: LAN =
+      // count only (null sizes = unlimited), relay = 50/100MB.
+      let attChannel = remoteAttachmentChannel(caller)
+      let attLimits = RemoteAttachmentCore.limits(for: attChannel)
       return (true, [
         "hostName": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
         "appVersion": currentAppVersion(),
         "protocol": 2,
-        "capabilities": ["dispatch", "confirmations-list", "confirmations-approve", "remote-ui", "lan-approval", "approval-sync", "login-sync-lan", "phone-logout", "chat-isolation", "account-page-approval-monitor", "remote-attachments"],
+        "capabilities": ["dispatch", "confirmations-list", "confirmations-approve", "remote-ui", "lan-approval", "approval-sync", "login-sync-lan", "phone-logout", "chat-isolation", "account-page-approval-monitor", "remote-attachments", "attachment-limits-v2"],
         "attachmentLimits": [
-          "maxCount": RemoteAttachmentCore.maxCount,
-          "maxSingleBytes": RemoteAttachmentCore.maxSingleBytes,
-          "maxTotalBytes": RemoteAttachmentCore.maxTotalBytes,
+          "channel": attChannel.rawValue,
+          "maxCount": attLimits.maxCount,
+          "maxSingleBytes": attLimits.maxSingleBytes as Any? ?? NSNull(),
+          "maxTotalBytes": attLimits.maxTotalBytes as Any? ?? NSNull(),
           "chunkBytes": RemoteAttachmentCore.chunkBytes,
         ],
         "remoteApprovalAllowed": store.settings.relay.allowRemoteApproval,
@@ -7970,7 +8024,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
       }
       let uploadIds = remoteAttachmentUploadIds(params)
       guard !uploadIds.invalid else {
-        return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 4 个）")
+        return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 10 个）")
       }
       var text = ((params["text"] as? String) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8016,7 +8070,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         }
         do {
           resolvedAttachments = try resolveRemoteAttachments(
-            deviceId: deviceId, uploadIds: uploadIds.ids)
+            deviceId: deviceId, uploadIds: uploadIds.ids,
+            channel: remoteAttachmentChannel(caller))
         } catch {
           return (false, nil, error.localizedDescription)
         }
@@ -8906,7 +8961,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         return (false, nil,
           "login_sync_lan_only: 登录态同步仅限局域网加密通道，公网中继禁止传输 Cookie")
       }
-      guard boundRateLimitOk(deviceId: deviceId, method: method) else {
+      guard boundRateLimitOk(
+        deviceId: deviceId, method: method, channel: .lan) else {
         return (false, nil, "rate_limited: 请求过于频繁，请稍后再试")
       }
       return await handleLoginSyncPull(params: params, deviceId: deviceId)
@@ -8916,7 +8972,9 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
       guard Self.boundRelayMethods.contains(method) else {
         return (false, nil, "method_not_allowed: 绑定设备只能调用派活与远程界面接口")
       }
-      guard boundRateLimitOk(deviceId: deviceId, method: method) else {
+      guard boundRateLimitOk(
+        deviceId: deviceId, method: method,
+        channel: remoteAttachmentChannel(caller)) else {
         return (false, nil, "rate_limited: 请求过于频繁，请稍后再试")
       }
       if method.hasPrefix("relay.attachment") {
@@ -8925,13 +8983,19 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         do {
           switch method {
           case "relay.attachmentBegin":
-            return (true, try remoteAttachmentBegin(deviceId: deviceId, params: params), nil)
+            return (true, try remoteAttachmentBegin(
+              deviceId: deviceId, params: params,
+              channel: remoteAttachmentChannel(caller)), nil)
           case "relay.attachmentChunk":
-            return (true, try remoteAttachmentChunk(deviceId: deviceId, params: params), nil)
+            return (true, try remoteAttachmentChunk(
+              deviceId: deviceId, params: params,
+              channel: remoteAttachmentChannel(caller)), nil)
           case "relay.attachmentStatus":
             return (true, try remoteAttachmentStatus(deviceId: deviceId, params: params), nil)
           case "relay.attachmentFinish":
-            return (true, try remoteAttachmentFinish(deviceId: deviceId, params: params), nil)
+            return (true, try remoteAttachmentFinish(
+              deviceId: deviceId, params: params,
+              channel: remoteAttachmentChannel(caller)), nil)
           case "relay.attachmentAbort":
             return (true, remoteAttachmentAbort(deviceId: deviceId, params: params), nil)
           default:
@@ -8946,7 +9010,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           .trimmingCharacters(in: .whitespacesAndNewlines)
         let uploadIds = remoteAttachmentUploadIds(params)
         guard !uploadIds.invalid else {
-          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 4 个）")
+          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 10 个）")
         }
         guard text.count <= 8000,
               !text.isEmpty || !uploadIds.ids.isEmpty else {
@@ -9001,7 +9065,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         if !demoUploadIds.isEmpty {
           guard let deviceId = caller.boundDeviceId,
                 let atts = try? resolveRemoteAttachments(
-                  deviceId: deviceId, uploadIds: demoUploadIds) else {
+                  deviceId: deviceId, uploadIds: demoUploadIds,
+                  channel: remoteAttachmentChannel(caller)) else {
             return (false, nil, "attachment_not_ready: 附件尚未上传完成或已过期，请重新上传")
           }
           markRemoteAttachmentsConsumed(
@@ -9164,7 +9229,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         var text = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let chatUploadIds = remoteAttachmentUploadIds(params)
         guard !chatUploadIds.invalid else {
-          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 4 个）")
+          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 10 个）")
         }
         if text.isEmpty, !chatUploadIds.ids.isEmpty {
           text = "请查看并分析附件内容。"
@@ -9180,7 +9245,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           }
           do {
             domAttachments = try resolveRemoteAttachments(
-              deviceId: deviceId, uploadIds: chatUploadIds.ids
+              deviceId: deviceId, uploadIds: chatUploadIds.ids,
+              channel: remoteAttachmentChannel(caller)
             ).map { try remoteAttachmentDomCopy($0) }
           } catch {
             return (false, nil, error.localizedDescription)
@@ -9745,7 +9811,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
         var text = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let groupUploadIds = remoteAttachmentUploadIds(params)
         guard !groupUploadIds.invalid else {
-          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 4 个）")
+          return (false, nil, "invalid_params: attachmentUploadIds 无效（最多 10 个）")
         }
         if text.isEmpty, !groupUploadIds.ids.isEmpty {
           text = "请查看并分析附件内容。"
@@ -9782,7 +9848,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           }
           do {
             groupAttachments = try resolveRemoteAttachments(
-              deviceId: deviceId, uploadIds: groupUploadIds.ids)
+              deviceId: deviceId, uploadIds: groupUploadIds.ids,
+              channel: remoteAttachmentChannel(caller))
           } catch {
             return (false, nil, error.localizedDescription)
           }
@@ -9805,7 +9872,8 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           _ = try await sendGroupMessage(
             groupId: gid, content: text, targetMembers: targetMembers,
             autoChannels: nil,
-            attachments: groupAttachments.isEmpty ? nil : groupAttachments)
+            attachments: groupAttachments.isEmpty ? nil : groupAttachments,
+            remoteAttachments: !groupAttachments.isEmpty)
         }
         if !groupUploadIds.ids.isEmpty, let deviceId = caller.boundDeviceId {
           markRemoteAttachmentsConsumed(

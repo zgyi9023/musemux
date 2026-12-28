@@ -1375,6 +1375,7 @@ private fun DispatchComposerCard(
             onRemoveDraft = { draft ->
                 scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
             },
+            transport = ui.transport,
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1441,15 +1442,29 @@ private fun DispatchComposerCard(
             )
         }
         Text(
-            AppLang.bi(
-                isEn,
-                "照片/附件经绑定设备加密通道分片传到 Mac 后随任务发出（最多 4 个，" +
-                    "单文件 ≤10MB、总计 ≤16MB）；不接受 Mac 本地文件路径。" +
-                    "带附件任务离线不能排队，失败重试不会重复派活。",
-                "Photos/files upload to the Mac over the bound-device encrypted " +
-                    "channel (max 4, ≤10MB each, ≤16MB total). Mac local paths " +
-                    "are not accepted; attachment tasks cannot queue offline.",
-            ),
+            if (ui.transport == "lan") {
+                AppLang.bi(
+                    isEn,
+                    "照片/附件经绑定设备加密通道分片传到 Mac 后随任务发出（局域网直连：" +
+                        "最多 10 个，单文件与总大小不限制，大文件可能耗时）；" +
+                        "不接受 Mac 本地文件路径。带附件任务离线不能排队，失败重试不会重复派活。",
+                    "Photos/files upload to the Mac over the bound-device encrypted " +
+                        "channel (LAN direct: max 10, no size limit; large files may " +
+                        "take a while). Mac local paths are not accepted; " +
+                        "attachment tasks cannot queue offline.",
+                )
+            } else {
+                AppLang.bi(
+                    isEn,
+                    "照片/附件经绑定设备加密通道分片传到 Mac 后随任务发出（公网中继：" +
+                        "最多 10 个，单文件 ≤50MB、总计 ≤100MB；局域网直连不限制大小）；" +
+                        "不接受 Mac 本地文件路径。带附件任务离线不能排队，失败重试不会重复派活。",
+                    "Photos/files upload to the Mac over the bound-device encrypted " +
+                        "channel (relay: max 10, ≤50MB each, ≤100MB total; LAN direct " +
+                        "has no size limit). Mac local paths are not accepted; " +
+                        "attachment tasks cannot queue offline.",
+                )
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 6.dp),

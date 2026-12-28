@@ -976,8 +976,8 @@ private fun GroupChatPane(
                     Text(
                         AppLang.bi(
                             isEn,
-                            "图片/视频/文件均可附（≤4 个、总计 ≤200MB）；>2MB 与视频走协议分片上传，API 成员仅图片",
-                            "Image/video/file attachments (max 4, 200MB); large/video via chunked protocol upload",
+                            "图片/视频/文件均可附（≤4 个、不限制大小，大文件可能耗时，官方页面自身上限除外）；>2MB 与视频走协议分片上传，API 成员仅图片",
+                            "Image/video/file attachments (max 4, no size limit; large files may take a while, official page limits still apply); large/video via chunked protocol upload",
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

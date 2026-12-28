@@ -1998,6 +1998,7 @@ private fun ChatComposer(
                 onRemoveDraft = { draft ->
                     scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
                 },
+                transport = ui.transport,
             )
         },
         placeholder = if (connected) {
@@ -2101,6 +2102,7 @@ private fun GroupComposer(
                 onRemoveDraft = { draft ->
                     scope.launch { controller.abortAttachmentUpload(draft.uploadId) }
                 },
+                transport = ui.transport,
             )
             if (mention != null && members.isNotEmpty()) {
                 MentionPickerPanel(
