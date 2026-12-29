@@ -131,6 +131,9 @@ class MainActivity : ComponentActivity() {
     private var toastMessage by mutableStateOf<String?>(null)
     private var busyStatus by mutableStateOf<String?>(null)
     private var updateInfo by mutableStateOf<ReleaseUpdateInfo?>(null)
+    // 1.13.12: persisted last update-check failure, shown durably on
+    // the settings card (manual failures are no longer toast-only).
+    private var updateCheckError by mutableStateOf<UpdateCheckCache.LastError?>(null)
     private var showUpdateDialog by mutableStateOf(false)
     private var updateDownloadProgress by mutableStateOf<Float?>(null)
     private var pendingInstallApk: File? = null
@@ -488,6 +491,16 @@ class MainActivity : ComponentActivity() {
 
         // Update-notification tap lands on the settings update card.
         MuseNotificationHelper.ensureUpdateChannel(this, isEn())
+        // Restore the last check result/failure so the settings card
+        // is accurate before any new check runs.
+        UpdateCheckCache.load(applicationContext)?.info?.let { cachedInfo ->
+            updateInfo = cachedInfo.copy(
+                hasUpdate = WebDavSync.compareSemver(
+                    cachedInfo.version, BuildConfig.VERSION_NAME,
+                ) > 0,
+            )
+        }
+        updateCheckError = UpdateCheckCache.loadError(applicationContext)
         if (intent?.getBooleanExtra(MuseNotificationHelper.EXTRA_OPEN_UPDATE, false) == true) {
             showSettings = true
             UpdateCheckCache.load(applicationContext)?.info?.let { cachedInfo ->
@@ -497,7 +510,7 @@ class MainActivity : ComponentActivity() {
         }
 
         // Silent background update check on launch (when enabled,
-        // daily-cached inside runCheckUpdate)
+        // 6h-cached inside runCheckUpdate; failures retry next launch)
         if (appState.settings.autoCheckUpdates) {
             runCheckUpdate(silent = true)
         }
@@ -960,6 +973,7 @@ class MainActivity : ComponentActivity() {
                         systemWebViewVersion = webViewPool.systemWebViewVersion,
                         busyText = busyStatus,
                         updateInfo = updateInfo,
+                        updateCheckError = updateCheckError,
                         updateDownloadProgress = updateDownloadProgress,
                         onBack = { showSettings = false },
                         onUpdateSettings = { next -> updateSettings(next) },
@@ -2448,15 +2462,18 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Update check (1.13.2): automatic (silent) checks use the daily
-     * cache — GitHub is queried at most once per 24h and a fresh
-     * cached result only refreshes the settings card. Manual checks
-     * always hit the network. A newly discovered version posts one
-     * low-importance「版本更新」notification (never the approval
-     * channel); nothing downloads or installs without the user's
-     * tap + the system install confirmation. Network failures are
-     * reported as-is on manual checks, stay silent on automatic
-     * ones, and never refresh the cache timestamp.
+     * Update check (1.13.2; 1.13.12 fallback + 6h cache): automatic
+     * (silent) checks use the 6h cache — a fresh cached result only
+     * refreshes the settings card. Manual checks always hit the
+     * network. The GitHub API failing (403 rate limit on shared
+     * proxy exits etc.) degrades to the releases/latest redirect
+     * inside WebDavSync. A newly discovered version posts one
+     * low-importance「版本更新」notification (its own channel, never
+     * the approval channel); nothing downloads or installs without
+     * the user's tap + system install confirmation. Failures are
+     * persisted and shown durably on the settings card (manual ones
+     * also toast); automatic failures never disturb, never refresh
+     * the success timestamp, and retry on the next launch.
      */
     private fun runCheckUpdate(silent: Boolean) {
         lifecycleScope.launch {
@@ -2478,6 +2495,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val info = WebDavSync.fetchLatestRelease(BuildConfig.VERSION_NAME)
                 updateInfo = info
+                updateCheckError = null
                 var notifiedVersion = cached?.notifiedVersion
                 if (info.hasUpdate && notifiedVersion != info.version) {
                     val summary = info.notesFor(isEn()).lineSequence()
@@ -2496,8 +2514,16 @@ class MainActivity : ComponentActivity() {
                     showMessage(info.statusMessage(BuildConfig.VERSION_NAME, isEn()))
                 }
             } catch (e: Exception) {
+                val lastError = UpdateCheckCache.LastError(
+                    kind = (e as? WebDavSync.UpdateCheckException)?.kind ?: "network",
+                    message = e.message
+                        ?: AppLang.bi(isEn(), "检查更新失败", "Update check failed"),
+                    atMs = System.currentTimeMillis(),
+                )
+                updateCheckError = lastError
+                UpdateCheckCache.saveError(applicationContext, lastError)
                 if (!silent) {
-                    showMessage(e.message ?: AppLang.bi(isEn(), "检查更新失败", "Update check failed"))
+                    showMessage(lastError.message)
                 }
             } finally {
                 if (!silent) busyStatus = null

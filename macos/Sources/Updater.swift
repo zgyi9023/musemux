@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 
 private let GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/zgyi9023/musemux/releases/latest"
+private let GITHUB_LATEST_PAGE_URL = "https://github.com/zgyi9023/musemux/releases/latest"
 
 func cleanVersionString(_ raw: String) -> String {
   var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -90,6 +91,134 @@ private func curlFetchData(url: String, headers: [String: String], timeoutSec: I
   return data
 }
 
+/// rate_limited (403/429 from the unauthenticated GitHub API,
+/// 60 req/h per IP — shared proxy exits exhaust it fast) vs other.
+func classifyUpdateHttpError(_ code: Int) -> String {
+  (code == 403 || code == 429) ? "rate_limited" : "http"
+}
+
+/// Parse the tag out of a releases/latest 302 Location. Strict:
+/// only this repo's tag pages count, anything else is rejected.
+func parseLatestReleaseTag(_ location: String?) -> String? {
+  guard let loc = location?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !loc.isEmpty else { return nil }
+  let pattern =
+    #"^(?:https://github\.com)?/zgyi9023/musemux/releases/tag/(v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/?$"#
+  guard let re = try? NSRegularExpression(pattern: pattern),
+        let m = re.firstMatch(
+          in: loc, range: NSRange(loc.startIndex..., in: loc)),
+        m.numberOfRanges > 1,
+        let r = Range(m.range(at: 1), in: loc) else { return nil }
+  return String(loc[r])
+}
+
+/// Build update state from a fallback tag using the fixed release
+/// asset naming (MuseMux-<ver>-macos-arm64.zip + .sha256). No
+/// digest is known here, so download must fetch the .sha256 file
+/// and abort if it is missing — never install unverified.
+func updateStateFromFallbackTag(
+  _ tag: String, currentVersion: String, checkedAtMs: Int64?
+) -> UpdateState {
+  var state = UpdateState.initial(currentVersion: currentVersion)
+  state.checkedAtMs = checkedAtMs
+  let latest = cleanVersionString(tag)
+  let assetName = "MuseMux-\(latest)-macos-arm64.zip"
+  let hasUpdate = compareSemver(currentVersion, latest) < 0
+  state.latestVersion = latest
+  state.hasUpdate = hasUpdate
+  state.releaseTitle = "MuseMux \(tag)"
+  state.releaseNotes =
+    "经备用通道确认版本（GitHub 接口限流或不可达），更新说明见 Release 页面。"
+  state.releaseUrl = "https://github.com/zgyi9023/musemux/releases/tag/\(tag)"
+  state.downloadUrl =
+    "https://github.com/zgyi9023/musemux/releases/download/\(tag)/\(assetName)"
+  state.assetName = assetName
+  state.assetSize = nil
+  state.assetSha256 = nil
+  state.status = hasUpdate ? "available" : "up_to_date"
+  state.message = updateCheckMessage(
+    currentVersion: currentVersion, latestVersion: latest) + "（经备用通道确认）"
+  return state
+}
+
+/// Pure mock-testable core of the degradation: given the API
+/// failure and the redirect Location, resolve fallback state.
+func fallbackStateAfterApiFailure(
+  location: String?, currentVersion: String, checkedAtMs: Int64?
+) -> UpdateState? {
+  guard let tag = parseLatestReleaseTag(location) else { return nil }
+  return updateStateFromFallbackTag(
+    tag, currentVersion: currentVersion, checkedAtMs: checkedAtMs)
+}
+
+/// Fetch releases/latest without following the redirect and read
+/// the tag from its Location. This page is not API-rate-limited.
+/// The trusted-hop delegate blocks the tag-page hop, so the task
+/// completes with the 302 response itself.
+private func fetchLatestTagViaRedirect(currentVersion: String) async throws -> String {
+  guard let url = URL(string: GITHUB_LATEST_PAGE_URL) else {
+    throw AppError("备用通道地址无效")
+  }
+  var req = URLRequest(url: url, timeoutInterval: 15)
+  req.setValue("text/html", forHTTPHeaderField: "Accept")
+  req.setValue("MuseMux/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+  let session = makeUpdaterSession(timeout: 15)
+  defer { session.invalidateAndCancel() }
+  do {
+    let (_, resp) = try await session.data(for: req)
+    if let http = resp as? HTTPURLResponse,
+       (300..<400).contains(http.statusCode),
+       let tag = parseLatestReleaseTag(
+         http.value(forHTTPHeaderField: "Location")) {
+      return tag
+    }
+    if let final = resp.url?.absoluteString,
+       let tag = parseLatestReleaseTag(final) {
+      return tag
+    }
+    throw AppError(
+      "备用通道未返回版本重定向（HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)）")
+  } catch let e as AppError {
+    throw e
+  } catch {
+    // URLSession may surface the blocked redirect as an error on
+    // some systems; the curl header probe below is the backstop.
+    return try await Task.detached(priority: .utility) {
+      try curlFetchRedirectTag(currentVersion: currentVersion)
+    }.value
+  }
+}
+
+private func curlFetchRedirectTag(currentVersion: String) throws -> String {
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+  proc.arguments = [
+    "-sS", "-D", "-", "-o", "/dev/null",
+    "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
+    "--http1.1", "--connect-timeout", "15", "--max-time", "30",
+    "-A", "MuseMux/\(currentVersion)", "--", GITHUB_LATEST_PAGE_URL,
+  ]
+  let outPipe = Pipe()
+  let errPipe = Pipe()
+  proc.standardOutput = outPipe
+  proc.standardError = errPipe
+  try proc.run()
+  let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+  _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+  proc.waitUntilExit()
+  let headers = String(data: data, encoding: .utf8) ?? ""
+  for line in headers.split(whereSeparator: \.isNewline) {
+    let parts = line.split(separator: ":", maxSplits: 1)
+    if parts.count == 2,
+       parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "location",
+       let tag = parseLatestReleaseTag(
+         String(parts[1]).trimmingCharacters(in: .whitespaces)) {
+      return tag
+    }
+  }
+  throw AppError("备用通道未返回版本重定向（curl 退出码 \(proc.terminationStatus)）")
+}
+
 func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
   var state = UpdateState.initial(currentVersion: currentVersion)
   state.checkedAtMs = nowMs()
@@ -106,6 +235,8 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
 
   var releaseData: Data?
   var lastErrMsg: String?
+  var apiErrorKind = "network"
+  var apiRateLimited = false
 
   let session = makeUpdaterSession(timeout: 15)
   defer { session.invalidateAndCancel() }
@@ -117,9 +248,14 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
         releaseData = data
         break
       }
+      apiErrorKind = classifyUpdateHttpError(code)
+      apiRateLimited = apiErrorKind == "rate_limited"
       lastErrMsg = code == 404 ? "仓库暂未发布任何 Release" : "检查更新失败（HTTP \(code)）"
-      if code == 404 { break }
+      // Rate limit / 404 will not heal on an immediate retry; go
+      // straight to the redirect fallback (not rate-limited).
+      if code == 404 || apiRateLimited { break }
     } catch {
+      apiErrorKind = "network"
       lastErrMsg = error.localizedDescription
     }
     if attempt < 2 {
@@ -127,7 +263,7 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     }
   }
 
-  if releaseData == nil {
+  if releaseData == nil && !apiRateLimited {
     do {
       releaseData = try await Task.detached(priority: .utility) {
         try curlFetchData(
@@ -144,14 +280,39 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     }
   }
 
-  guard let data = releaseData else {
+  if let data = releaseData {
+    let parsed = updateStateFromReleaseData(
+      data, currentVersion: currentVersion, checkedAtMs: state.checkedAtMs)
+    if parsed.status != "error" { return parsed }
+    // Unparseable API payload also degrades to the redirect.
+    apiErrorKind = "http"
+    lastErrMsg = parsed.message ?? lastErrMsg
+  }
+
+  // 1.13.12 degradation: ANY API failure (403 rate limit on shared
+  // proxy exits, other HTTP, network, parse) falls back to the
+  // releases/latest 302 redirect, which is not rate-limited.
+  do {
+    let tag = try await fetchLatestTagViaRedirect(currentVersion: currentVersion)
+    return updateStateFromFallbackTag(
+      tag, currentVersion: currentVersion, checkedAtMs: state.checkedAtMs)
+  } catch {
     state.status = "error"
-    state.message = "检查更新网络失败：\(lastErrMsg ?? "未知错误")"
+    let fbMsg = error.localizedDescription
+    switch apiErrorKind {
+    case "rate_limited":
+      state.message =
+        "检查更新失败：GitHub 接口限流，备用通道也未成功（\(fbMsg)）。请稍后重试，自动检查下次启动会再试"
+    case "http":
+      state.message =
+        "检查更新失败：\(lastErrMsg ?? "未知错误")；备用通道也未成功（\(fbMsg)）。请稍后重试"
+    default:
+      state.message =
+        "检查更新失败：网络错误（\(lastErrMsg ?? "未知错误")），备用通道也未成功（\(fbMsg)）。请检查网络后重试"
+    }
     return state
   }
 
-  return updateStateFromReleaseData(
-    data, currentVersion: currentVersion, checkedAtMs: state.checkedAtMs)
 }
 
 /// Accurate three-state wording: newer / equal / local ahead of the
@@ -253,13 +414,17 @@ func updateStateFromReleaseData(
   }
 }
 
-/// Daily auto-check cache: last result + which version already got
-/// a system notification, so auto checks hit GitHub at most once a
-/// day and never re-notify the same version. Plain JSON in the app
-/// data dir (no secrets).
+/// Auto-check cache (6h since 1.13.12): last successful result +
+/// which version already got a system notification, so auto checks
+/// hit GitHub at most once per 6h and never re-notify the same
+/// version. The last failure is kept separately so the settings
+/// card shows the reason durably across restarts; it never
+/// refreshes the success timestamp, so failures retry next launch.
+/// Plain JSON in the app data dir (no secrets).
 struct UpdateCheckCache: Codable {
   var state: UpdateState
   var notifiedVersion: String?
+  var lastError: UpdateState? = nil
 }
 
 enum UpdateCheckCacheStore {
@@ -279,10 +444,13 @@ enum UpdateCheckCacheStore {
       at: userDataDir, withIntermediateDirectories: true)
     try? data.write(to: fileUrl(userDataDir: userDataDir), options: .atomic)
   }
-  /// Auto checks are due at most once per 24h.
+  /// Auto checks are due at most once per 6h. An error-only cache
+  /// is never fresh: the next launch retries.
   static func isFresh(_ cache: UpdateCheckCache?, nowMs: Int64) -> Bool {
-    guard let checked = cache?.state.checkedAtMs else { return false }
-    return nowMs - checked < 24 * 60 * 60 * 1000
+    guard let cache, cache.state.status != "error",
+          let checked = cache.state.checkedAtMs else { return false }
+    let age = nowMs - checked
+    return age >= 0 && age < 6 * 60 * 60 * 1000
   }
 }
 
@@ -414,8 +582,9 @@ private func isTrustedMacReleaseUrl(_ url: URL) -> Bool {
     || host == "release-assets.githubusercontent.com"
 }
 
-/// Returns nil when the release ships no .sha256 asset (download
-/// proceeds unverified and says so); throws on other failures.
+/// Throws when the release ships no .sha256 asset: since 1.13.12
+/// a missing checksum aborts the download (never install
+/// unverified), matching the Android installer.
 private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String) async throws -> String? {
   guard let shaUrl = URL(string: "\(downloadUrl).sha256"), isTrustedMacReleaseUrl(shaUrl) else {
     throw AppError("SHA-256 校验文件地址无效")
@@ -427,7 +596,9 @@ private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String)
   defer { session.finishTasksAndInvalidate() }
   let (data, resp) = try await session.data(for: req)
   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-  if code == 404 { return nil }
+  if code == 404 {
+    throw AppError("该版本未提供 SHA-256 校验文件，已中止下载（无校验不安装），请前往 GitHub 手动下载并核对")
+  }
   guard code == 200 else {
     throw AppError("获取 .sha256 校验文件失败（HTTP \(code)），已中止下载，请稍后重试或前往 GitHub 手动下载")
   }
@@ -441,11 +612,10 @@ private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String)
 }
 
 /// Download the release asset into ~/Downloads and verify SHA-256
-/// when the release provides one (asset digest or .sha256 file).
+/// (asset digest or .sha256 file; missing checksum aborts).
 /// Deliberately NO self-replacement: the user unzips and replaces
 /// the app manually after confirming. A checksum mismatch deletes
-/// the file and throws; a missing checksum proceeds but is reported
-/// as unverified via `shaVerified == false`.
+/// the file and throws.
 func downloadUpdateAsset(
   downloadUrl: String,
   assetName: String?,
@@ -521,15 +691,16 @@ func downloadUpdateAsset(
   let data = try Data(contentsOf: tempFile, options: .mappedIfSafe)
   let actualSha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   var shaVerified = false
-  if let expectedSha256 {
+  guard let expectedSha256 else {
+    throw AppError("该版本未提供 SHA-256 校验文件，已中止下载（无校验不安装），请前往 GitHub 手动下载并核对")
+  }
+  if true {
     guard actualSha256 == expectedSha256 else {
       throw AppError(
         "安装包 SHA-256 校验失败（期望 \(expectedSha256.prefix(12))…，实际 \(actualSha256.prefix(12))…），已删除下载文件并阻止使用，文件可能损坏或被篡改")
     }
     shaVerified = true
     onProgress("downloading", 0.96, "SHA-256 校验通过，正在保存到「下载」文件夹…")
-  } else {
-    onProgress("downloading", 0.96, "该版本未提供 SHA-256 校验文件，正在保存到「下载」文件夹（未校验）…")
   }
 
   try FileManager.default.createDirectory(

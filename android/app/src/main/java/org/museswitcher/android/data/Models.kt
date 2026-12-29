@@ -428,13 +428,19 @@ data class ReleaseUpdateInfo(
     val apkSizeBytes: Long = 0L,
     val hasUpdate: Boolean,
     val checkedAtMs: Long = 0L,
+    /** 1.13.12: true when resolved via the releases/latest redirect
+     *  fallback (GitHub API rate-limited / unreachable). Asset URLs
+     *  are then built from the fixed release naming convention and
+     *  the .sha256 file is fetched at download time (mandatory). */
+    val viaFallback: Boolean = false,
 ) {
     fun notesFor(isEn: Boolean): String =
         if (isEn) releaseNotesEn.ifBlank { releaseNotesZh } else releaseNotesZh.ifBlank { releaseNotesEn }
 
     /** Accurate status line: never a downgrade prompt when the
      *  installed build is ahead of the public release. */
-    fun statusMessage(currentVersion: String, isEn: Boolean): String = when {
+    fun statusMessage(currentVersion: String, isEn: Boolean): String {
+        val base = when {
         hasUpdate -> if (isEn) "New version $tagName available"
             else "发现新版本 $tagName"
         WebDavSync.compareSemver(version, currentVersion) < 0 ->
@@ -442,6 +448,10 @@ data class ReleaseUpdateInfo(
             else "当前 v$currentVersion 高于公开最新 $tagName，已是最新，不会降级"
         else -> if (isEn) "Up to date ($tagName)"
             else "当前已是最新版本（$tagName）"
+        }
+        return if (viaFallback) {
+            base + if (isEn) " (confirmed via fallback channel)" else "（经备用通道确认）"
+        } else base
     }
 }
 

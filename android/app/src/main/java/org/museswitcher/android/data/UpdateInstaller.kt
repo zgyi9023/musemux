@@ -202,17 +202,23 @@ object UpdateInstaller {
 
 
 /**
- * Daily update-check cache (1.13.2). Automatic checks hit GitHub at
- * most once per 24h; the cached result drives the settings card and
- * the once-per-version notification. Manual checks always go to the
- * network. Only successful checks refresh the timestamp, so a
- * network failure never suppresses the next automatic retry.
+ * Update-check cache (1.13.2, 6h since 1.13.12). Automatic checks
+ * hit GitHub at most once per 6h; the cached result drives the
+ * settings card and the once-per-version notification. Manual
+ * checks always go to the network. Only successful checks refresh
+ * the timestamp, so a failure retries on the next launch instead
+ * of suppressing checks. The last failure is persisted separately
+ * so the settings card shows the reason durably (not just a toast)
+ * across restarts; a success clears it.
  */
 object UpdateCheckCache {
     private const val PREFS = "musemux_update_check"
-    const val FRESH_MS = 24L * 60 * 60 * 1000
+    const val FRESH_MS = 6L * 60 * 60 * 1000
 
     data class Cached(val info: ReleaseUpdateInfo, val notifiedVersion: String?)
+
+    /** Persisted last failure: kind is rate_limited | network | http. */
+    data class LastError(val kind: String, val message: String, val atMs: Long)
 
     fun load(context: Context): Cached? {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -232,6 +238,7 @@ object UpdateCheckCache {
                 apkSizeBytes = p.getLong("apkSizeBytes", 0L),
                 hasUpdate = p.getBoolean("hasUpdate", false),
                 checkedAtMs = checkedAt,
+                viaFallback = p.getBoolean("viaFallback", false),
             ),
             notifiedVersion = p.getString("notifiedVersion", null),
         )
@@ -253,7 +260,27 @@ object UpdateCheckCache {
             .putLong("apkSizeBytes", info.apkSizeBytes)
             .putBoolean("hasUpdate", info.hasUpdate)
             .putLong("checkedAtMs", info.checkedAtMs)
+            .putBoolean("viaFallback", info.viaFallback)
             .putString("notifiedVersion", notifiedVersion)
+            .remove("lastErrorKind")
+            .remove("lastErrorMessage")
+            .remove("lastErrorAtMs")
             .apply()
+    }
+
+    fun saveError(context: Context, error: LastError) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("lastErrorKind", error.kind)
+            .putString("lastErrorMessage", error.message)
+            .putLong("lastErrorAtMs", error.atMs)
+            .apply()
+    }
+
+    fun loadError(context: Context): LastError? {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val kind = p.getString("lastErrorKind", null) ?: return null
+        val atMs = p.getLong("lastErrorAtMs", 0L)
+        if (atMs <= 0L) return null
+        return LastError(kind, p.getString("lastErrorMessage", "") ?: "", atMs)
     }
 }

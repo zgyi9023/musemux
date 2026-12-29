@@ -72,6 +72,7 @@ import org.museswitcher.android.data.LoginSyncAuditRecord
 import org.museswitcher.android.data.SyncedLoginRecord
 import org.museswitcher.android.data.MuseNotificationHelper
 import org.museswitcher.android.data.ReleaseUpdateInfo
+import org.museswitcher.android.data.UpdateCheckCache
 import org.museswitcher.android.data.SyncEngine
 import org.museswitcher.android.data.SyncState
 import org.museswitcher.android.data.WebDavConfig
@@ -88,6 +89,7 @@ fun SettingsScreen(
     systemWebViewVersion: String,
     busyText: String?,
     updateInfo: ReleaseUpdateInfo?,
+    updateCheckError: UpdateCheckCache.LastError? = null,
     updateDownloadProgress: Float?,
     onBack: () -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
@@ -499,8 +501,8 @@ fun SettingsScreen(
                     title = AppLang.bi(isEn, "自动检查更新", "Automatic update checks"),
                     subtitle = AppLang.bi(
                         isEn,
-                        "每天至多查一次 GitHub Releases（结果缓存）；发现新版推一条低打扰「版本更新」通知并在下方提示，下载校验 SHA-256 后走系统安装确认，不静默安装",
-                        "Checks GitHub Releases at most once a day (cached); a new version posts one low-key notification, downloads are SHA-256 verified and installed only via system confirmation",
+                        "每 6 小时至多查一次 GitHub Releases（结果缓存，失败下次启动重试）；发现新版推一条低打扰「版本更新」通知并在下方提示，下载校验 SHA-256 后走系统安装确认，不静默安装",
+                        "Checks GitHub Releases at most once per 6 hours (cached; failures retry next launch); a new version posts one low-key notification, downloads are SHA-256 verified and installed only via system confirmation",
                     ),
                     checked = settings.autoCheckUpdates,
                     onCheckedChange = { onUpdateSettings(settings.copy(autoCheckUpdates = it)) },
@@ -986,6 +988,51 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     ) { Text("GitHub") }
                 }
+                if (updateCheckError != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = AppLang.bi(
+                                    isEn,
+                                    when (updateCheckError.kind) {
+                                        "rate_limited" -> "上次检查失败：GitHub 接口限流"
+                                        "network" -> "上次检查失败：网络错误"
+                                        else -> "上次检查失败"
+                                    },
+                                    when (updateCheckError.kind) {
+                                        "rate_limited" -> "Last check failed: GitHub API rate-limited"
+                                        "network" -> "Last check failed: network error"
+                                        else -> "Last check failed"
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = updateCheckError.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = AppLang.bi(
+                                    isEn,
+                                    "失败时间：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateCheckError.atMs))}（自动检查下次启动会重试，也可点上方「检查更新」立即重试）",
+                                    "Failed at: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateCheckError.atMs))} (auto-check retries next launch, or tap Check Updates now)",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
                 if (updateInfo != null) {
                     Spacer(Modifier.height(10.dp))
                     Surface(
@@ -1012,8 +1059,8 @@ fun SettingsScreen(
                                 Text(
                                     text = AppLang.bi(
                                         isEn,
-                                        "上次检查：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))}（自动检查每天至多一次）",
-                                        "Last checked: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))} (auto-check at most daily)",
+                                        "上次检查：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))}（自动检查每 6 小时至多一次）",
+                                        "Last checked: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(updateInfo.checkedAtMs))} (auto-check at most every 6 hours)",
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

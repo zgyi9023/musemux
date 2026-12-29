@@ -250,16 +250,141 @@ object WebDavSync {
             }
         }
 
+    /** 1.13.12: classified update-check failure so the settings card
+     *  can persist an accurate reason (rate limit vs network). */
+    class UpdateCheckException(val kind: String, message: String) :
+        IllegalStateException(message)
+
+    /** rate_limited (403/429 from the unauthenticated GitHub API,
+     *  60 req/h per IP — shared proxy exits exhaust it fast) vs
+     *  other HTTP failures. */
+    fun classifyUpdateHttpError(code: Int): String =
+        if (code == 403 || code == 429) "rate_limited" else "http"
+
+    private val LATEST_TAG_REGEX = Regex(
+        "^(?:https://github\\.com)?/zgyi9023/musemux/releases/tag/(v\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?)/?$"
+    )
+
+    /** Parse the tag out of a releases/latest 302 Location. Strict:
+     *  only this repo's tag pages count, anything else is rejected. */
+    fun parseLatestRedirectTag(location: String?): String? {
+        val loc = location?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        return LATEST_TAG_REGEX.matchEntire(loc)?.groupValues?.getOrNull(1)
+    }
+
+    /** Build update info from a fallback tag using the fixed release
+     *  asset naming (MuseMux-<ver>.apk + .sha256). No digest is
+     *  known here, so the installer must fetch the .sha256 file and
+     *  abort if it is missing — never install unverified. */
+    fun fallbackReleaseInfo(
+        tag: String,
+        currentVersion: String,
+        checkedAtMs: Long,
+    ): ReleaseUpdateInfo {
+        val version = tag.trimStart('v', 'V')
+        val base = "https://github.com/zgyi9023/musemux/releases/download/$tag"
+        val apkUrl = "$base/MuseMux-$version.apk"
+        return ReleaseUpdateInfo(
+            tagName = tag,
+            version = version,
+            releaseNotesZh = "经备用通道确认版本（GitHub 接口限流或不可达），更新说明见 Release 页面。",
+            releaseNotesEn = "Version confirmed via the fallback channel (GitHub API rate-limited or unreachable); see the Release page for notes.",
+            htmlUrl = "https://github.com/zgyi9023/musemux/releases/tag/$tag",
+            apkDownloadUrl = apkUrl,
+            apkSha256 = null,
+            apkSha256Url = "$apkUrl.sha256",
+            apkSizeBytes = 0L,
+            hasUpdate = compareSemver(version, currentVersion) > 0,
+            checkedAtMs = checkedAtMs,
+            viaFallback = true,
+        )
+    }
+
+    /** Pure mock-testable core of the degradation: given the API
+     *  failure (HTTP code, null for a network exception) and the
+     *  redirect Location, resolve fallback info or null. */
+    fun fallbackAfterApiFailure(
+        apiHttpCode: Int?,
+        location: String?,
+        currentVersion: String,
+        checkedAtMs: Long,
+    ): ReleaseUpdateInfo? {
+        val tag = parseLatestRedirectTag(location) ?: return null
+        return fallbackReleaseInfo(tag, currentVersion, checkedAtMs)
+    }
+
+    private fun fetchLatestViaRedirect(currentVersion: String): ReleaseUpdateInfo {
+        val req = Request.Builder()
+            .url("https://github.com/zgyi9023/musemux/releases/latest")
+            .header("Accept", "text/html")
+            .header("User-Agent", "MuseMuxAndroid/$currentVersion")
+            .build()
+        // httpClient does not follow redirects, so the 302 Location
+        // (…/releases/tag/vX.Y.Z) is read directly. This page is not
+        // subject to the API rate limit.
+        httpClient.newCall(req).execute().use { resp ->
+            val location = resp.header("Location")
+            val info = fallbackAfterApiFailure(
+                null, location, currentVersion, System.currentTimeMillis(),
+            )
+            if (info != null && resp.code in 300..399) return info
+            throw IllegalStateException(
+                "备用通道未返回版本重定向（HTTP ${resp.code}）/ Fallback redirect missing (HTTP ${resp.code})"
+            )
+        }
+    }
+
     suspend fun fetchLatestRelease(currentVersion: String): ReleaseUpdateInfo = withContext(Dispatchers.IO) {
+        try {
+            fetchLatestViaApi(currentVersion)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (apiError: Exception) {
+            // 1.13.12 degradation: ANY API failure (403 rate limit on
+            // shared proxy exits, other HTTP, network, parse) falls
+            // back to the releases/latest redirect, which is not
+            // rate-limited. Only if both fail is the check an error,
+            // classified by the original API failure.
+            try {
+                fetchLatestViaRedirect(currentVersion)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (fallbackError: Exception) {
+                val kind = (apiError as? UpdateCheckException)?.kind ?: "network"
+                val apiMsg = apiError.message ?: "未知错误"
+                val fbMsg = fallbackError.message ?: "未知错误"
+                throw UpdateCheckException(
+                    kind,
+                    when (kind) {
+                        "rate_limited" ->
+                            "检查更新失败：GitHub 接口限流，备用通道也未成功（$fbMsg）。请稍后重试，自动检查下次启动会再试 / " +
+                                "Update check failed: GitHub API rate-limited and fallback failed ($fbMsg)"
+                        "http" ->
+                            "检查更新失败：$apiMsg；备用通道也未成功（$fbMsg）。请稍后重试 / " +
+                                "Update check failed: $apiMsg; fallback also failed ($fbMsg)"
+                        else ->
+                            "检查更新失败：网络错误（$apiMsg），备用通道也未成功（$fbMsg）。请检查网络后重试 / " +
+                                "Update check failed: network error ($apiMsg), fallback also failed ($fbMsg)"
+                    },
+                )
+            }
+        }
+    }
+
+    private fun fetchLatestViaApi(currentVersion: String): ReleaseUpdateInfo {
         val req = Request.Builder()
             .url("https://api.github.com/repos/zgyi9023/musemux/releases/latest")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "MuseMuxAndroid/$currentVersion")
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        return httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IllegalStateException("检查更新失败 / Update check failed (HTTP ${resp.code})")
+                throw UpdateCheckException(
+                    classifyUpdateHttpError(resp.code),
+                    "检查更新失败 / Update check failed (HTTP ${resp.code})",
+                )
             }
             val text = resp.body?.string().orEmpty()
             val dto = MuseJson.decodeFromString(GitHubReleaseDto.serializer(), text)

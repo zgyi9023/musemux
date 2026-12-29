@@ -6,7 +6,8 @@ import Foundation
 //   macos/Sources/QQBotNotify.swift macos/Sources/Updater.swift \
 //   tests/UpdateCheckTest.swift -framework AppKit -framework CryptoKit
 // Mock GitHub Release payloads: newer / equal / local-ahead states,
-// asset+digest selection, daily-cache freshness, cached-state refresh.
+// asset+digest selection, 6h-cache freshness, cached-state refresh,
+// 1.13.12 mock-403 redirect fallback parsing + fixed asset naming.
 
 @main struct T {
   static func release(tag: String) -> Data {
@@ -59,13 +60,54 @@ import Foundation
       Data("not json".utf8), currentVersion: "1.13.2", checkedAtMs: 1000)
     check("garbage is error", garbage.status == "error" && !garbage.hasUpdate)
 
-    // Daily cache freshness
+    // 6h cache freshness; error-only cache never fresh (retry)
     let cache = UpdateCheckCache(state: newer, notifiedVersion: "1.14.0")
-    check("cache fresh within 24h",
-          UpdateCheckCacheStore.isFresh(cache, nowMs: 1000 + 23 * 3600 * 1000))
-    check("cache stale after 24h",
-          !UpdateCheckCacheStore.isFresh(cache, nowMs: 1000 + 25 * 3600 * 1000))
+    check("cache fresh within 6h",
+          UpdateCheckCacheStore.isFresh(cache, nowMs: 1000 + 5 * 3600 * 1000))
+    check("cache stale after 6h",
+          !UpdateCheckCacheStore.isFresh(cache, nowMs: 1000 + 7 * 3600 * 1000))
     check("no cache not fresh", !UpdateCheckCacheStore.isFresh(nil, nowMs: 1000))
+    let errCache = UpdateCheckCache(state: garbage, notifiedVersion: nil)
+    check("error cache not fresh",
+          !UpdateCheckCacheStore.isFresh(errCache, nowMs: 1000 + 60 * 1000))
+
+    // Mock 403 degradation: API rate-limited, releases/latest
+    // 302 Location resolves to fixed-name Mac asset, no digest
+    // (download must fetch .sha256 and abort if missing).
+    check("403 classified rate_limited",
+          classifyUpdateHttpError(403) == "rate_limited"
+            && classifyUpdateHttpError(429) == "rate_limited"
+            && classifyUpdateHttpError(500) == "http")
+    let fb = fallbackStateAfterApiFailure(
+      location: "https://github.com/zgyi9023/musemux/releases/tag/v1.14.0",
+      currentVersion: "1.13.2", checkedAtMs: 2000)
+    check("fallback newer available",
+          fb?.hasUpdate == true && fb?.status == "available")
+    check("fallback fixed asset name",
+          fb?.assetName == "MuseMux-1.14.0-macos-arm64.zip")
+    check("fallback fixed download url",
+          fb?.downloadUrl
+            == "https://github.com/zgyi9023/musemux/releases/download/v1.14.0/MuseMux-1.14.0-macos-arm64.zip")
+    check("fallback has no digest", fb?.assetSha256 == nil)
+    check("fallback message marked",
+          fb?.message?.contains("备用通道") == true)
+    let fbEqual = fallbackStateAfterApiFailure(
+      location: "https://github.com/zgyi9023/musemux/releases/tag/v1.13.2",
+      currentVersion: "1.13.2", checkedAtMs: 2000)
+    check("fallback equal up_to_date",
+          fbEqual?.hasUpdate == false && fbEqual?.status == "up_to_date")
+    check("foreign redirect rejected",
+          parseLatestReleaseTag(
+            "https://evil.example/zgyi9023/musemux/releases/tag/v9.9.9") == nil)
+    check("other repo redirect rejected",
+          parseLatestReleaseTag(
+            "https://github.com/other/repo/releases/tag/v9.9.9") == nil)
+    check("latest page itself rejected",
+          parseLatestReleaseTag(
+            "https://github.com/zgyi9023/musemux/releases/latest") == nil)
+    check("malformed tag rejected",
+          parseLatestReleaseTag(
+            "https://github.com/zgyi9023/musemux/releases/tag/not-a-version") == nil)
 
     // Cached available state refreshed after upgrading past it
     let refreshed = refreshedUpdateState(newer, currentVersion: "1.14.0")

@@ -679,6 +679,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       self.activeAccountId = store.accounts.first?.id
     }
     self.activeGroupId = store.groupChats.first?.id
+    // 1.13.12: restore the last update-check result/failure so the
+    // settings card is accurate before any new check runs. A newer
+    // failure wins over the older successful result.
+    if let cache = UpdateCheckCacheStore.load(userDataDir: userDataDir) {
+      let ver = currentAppVersion()
+      if let err = cache.lastError,
+         (err.checkedAtMs ?? 0) >= (cache.state.checkedAtMs ?? 0) {
+        self.updateState = err
+        self.updateState.currentVersion = ver
+      } else if cache.state.status != "error" {
+        self.updateState = refreshedUpdateState(cache.state, currentVersion: ver)
+      } else {
+        self.updateState = cache.state
+        self.updateState.currentVersion = ver
+      }
+    }
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -947,12 +963,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   /// Update check against GitHub Releases (zgyi9023/musemux).
-  /// Silent (auto) checks hit the network at most once per 24h and
-  /// reuse the cached result; manual checks always fetch. A newly
-  /// discovered version posts one system notification (once per
-  /// version, respecting the desktop-notification setting) plus the
-  /// in-app prompt; network failures are reported as-is and never
-  /// mark the app up to date.
+  /// Silent (auto) checks hit the network at most once per 6h and
+  /// reuse the cached result; manual checks always fetch. API
+  /// failure (403 rate limit etc.) degrades to the releases/latest
+  /// redirect inside the updater. A newly discovered version posts
+  /// one system notification (once per version, respecting the
+  /// desktop-notification setting) plus the in-app prompt. Failures
+  /// persist on the settings card (never toast-only), stay silent
+  /// on automatic checks, never mark the app up to date, and retry
+  /// on the next launch / hourly tick.
   @discardableResult
   func performUpdateCheck(silent: Bool) async -> ManagerSnapshot {
     if updateState.status == "downloading" {
@@ -962,7 +981,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var cache = UpdateCheckCacheStore.load(userDataDir: userDataDir)
     if silent, UpdateCheckCacheStore.isFresh(cache, nowMs: nowMs()),
        let cached = cache?.state {
-      updateState = refreshedUpdateState(cached, currentVersion: ver)
+      // A failure newer than the fresh success stays visible.
+      if let err = cache?.lastError,
+         (err.checkedAtMs ?? 0) > (cached.checkedAtMs ?? 0) {
+        updateState = err
+        updateState.currentVersion = ver
+      } else {
+        updateState = refreshedUpdateState(cached, currentVersion: ver)
+      }
       let snap = makeSnapshot()
       emitSnapshot(snap)
       return snap
@@ -975,15 +1001,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let res = await fetchLatestGithubRelease(currentVersion: ver)
     updateState = res
     if res.status != "error" {
-      // Only successful checks refresh the daily cache, so a
-      // network failure retries on the next auto tick instead of
-      // suppressing checks for a day.
-      var next = UpdateCheckCache(state: res, notifiedVersion: cache?.notifiedVersion)
+      // Only successful checks refresh the 6h cache timestamp, so
+      // a failure retries on the next launch/tick instead of
+      // suppressing checks. Success clears any persisted failure.
+      var next = UpdateCheckCache(
+        state: res, notifiedVersion: cache?.notifiedVersion, lastError: nil)
       if res.hasUpdate, let latest = res.latestVersion,
          next.notifiedVersion != latest {
         postUpdateNotification(res)
         next.notifiedVersion = latest
       }
+      cache = next
+      UpdateCheckCacheStore.save(next, userDataDir: userDataDir)
+    } else {
+      // Persist the failure reason for the settings card without
+      // touching the last successful result/timestamp.
+      let next = UpdateCheckCache(
+        state: cache?.state ?? res,
+        notifiedVersion: cache?.notifiedVersion,
+        lastError: res)
       cache = next
       UpdateCheckCacheStore.save(next, userDataDir: userDataDir)
     }
@@ -2482,8 +2518,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     updateCheckTimer?.invalidate()
     updateCheckTimer = nil
     guard store.settings.autoCheckUpdates else { return }
-    // Hourly tick, but performUpdateCheck(silent:) reuses the daily
-    // cache, so GitHub is queried at most once per 24h.
+    // Hourly tick, but performUpdateCheck(silent:) reuses the 6h
+    // cache, so GitHub is queried at most once per 6h; a failed
+    // check retries on the next tick / launch.
     updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self, !self.isQuitting, self.store.settings.autoCheckUpdates else { return }

@@ -4575,7 +4575,9 @@ function renderSettingsStage(): string {
                       ? `<span class="badge">新版本 v${esc(upd.latestVersion)}</span>`
                       : upd?.status === "up_to_date"
                         ? `<span class="badge ok">已是最新</span>`
-                        : ""
+                        : upd?.status === "error"
+                          ? `<span class="badge muted">检查失败</span>`
+                          : ""
                   }
                 </div>
                 <div class="panel-card-desc">${esc(upd?.message || "从 GitHub Releases（zgyi9023/musemux）检查新版本；有新版时下载更新包并校验 SHA-256，解压后手动替换，不会自动安装。")}</div>
@@ -4600,12 +4602,12 @@ function renderSettingsStage(): string {
             ${upd?.hasUpdate && upd.releaseNotes ? `<div class="release-notes-box" data-no-i18n="1" style="margin-top:10px;max-height:160px;overflow:auto">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)).slice(0, 1200))}</div>` : ""}
             <div class="field-row" style="gap:8px;align-items:center;margin-top:8px">
               ${upd?.releaseUrl ? `<button class="btn sm" id="btn-open-release-url-settings">打开 Release 页</button>` : ""}
-              <small>${upd?.checkedAtMs ? `上次检查：${esc(new Date(upd.checkedAtMs).toLocaleString())}（自动检查每天至多一次，结果缓存）` : "尚未检查过更新"}</small>
+              <small>${upd?.checkedAtMs ? `上次检查：${esc(new Date(upd.checkedAtMs).toLocaleString())}（自动检查每 6 小时至多一次，结果缓存；失败下次启动重试）` : "尚未检查过更新"}</small>
             </div>
             <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px">
               <div>
                 <strong>自动检查更新</strong>
-                <small>每天至多自动查一次 GitHub Releases（结果缓存）；发现新版时界面提示并推一条系统通知（每个版本只推一次，受桌面通知开关控制）。不会自动下载或安装，下载后由你确认手动替换。</small>
+                <small>每 6 小时至多自动查一次 GitHub Releases（结果缓存，失败下次启动重试，失败原因常驻上方卡片）；接口限流时自动走备用通道确认版本。发现新版时界面提示并推一条系统通知（每个版本只推一次，受桌面通知开关控制）。不会自动下载或安装，下载校验 SHA-256 后由你确认手动替换，无校验文件不安装。</small>
               </div>
               <input type="checkbox" class="switch" id="set-auto-updates" ${st.autoCheckUpdates === true ? "checked" : ""} />
             </div>
