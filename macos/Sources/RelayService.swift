@@ -1078,6 +1078,8 @@ final class RelayService: @unchecked Sendable {
     "relay.attachmentBegin", "relay.attachmentChunk",
     "relay.attachmentStatus", "relay.attachmentFinish",
     "relay.attachmentAbort",
+    // 1.13.11 media download bytes ride the LAN E2E session too.
+    "relay.mediaInfo", "relay.mediaChunk",
     "relay.sendChat", "relay.sendGroup", "relay.dispatch",
   ]
 

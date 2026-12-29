@@ -142,8 +142,52 @@ fun formatBytes(bytes: Long?): String {
     }
 }
 
+/** Local body file for an attachment/artifact: the stored localPath
+ *  when present, else the inline dataUrl decoded into cache.
+ *  Null when the body is not on this device. */
+fun localMediaBodyFile(
+    context: Context,
+    localPath: String?,
+    dataUrl: String?,
+    name: String?,
+): File? {
+    if (!localPath.isNullOrBlank()) {
+        val f = File(localPath)
+        if (f.isFile && f.length() > 0) return f
+    }
+    if (!dataUrl.isNullOrBlank() && dataUrl.contains(",")) {
+        return runCatching {
+            val bytes = Base64.decode(
+                dataUrl.substringAfter(","), Base64.DEFAULT,
+            )
+            if (bytes.isEmpty()) return@runCatching null
+            val dir = File(context.cacheDir, "local-media")
+                .apply { mkdirs() }
+            val ext = (name ?: "").substringAfterLast('.', "")
+                .filter { it.isLetterOrDigit() }.take(8)
+            val key = CheckpointStore.sha256Hex(bytes).take(24)
+            val f = File(dir, if (ext.isEmpty()) key else "$key.$ext")
+            if (!f.isFile || f.length() != bytes.size.toLong()) {
+                f.writeBytes(bytes)
+            }
+            f
+        }.getOrNull()
+    }
+    return null
+}
+
 @Composable
-fun AttachmentPreview(att: GroupChatAttachment, isEn: Boolean) {
+fun AttachmentPreview(
+    att: GroupChatAttachment,
+    isEn: Boolean,
+    onShowMessage: (String) -> Unit = {},
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showImage by remember(att.id) { mutableStateOf(false) }
+    val bodyFile = remember(att.id, att.localPath, att.dataUrl) {
+        localMediaBodyFile(context, att.localPath, att.dataUrl, att.name)
+    }
     Column {
         when {
             att.effectiveKind == "image" && att.dataUrl.isNotBlank() ->
@@ -181,6 +225,62 @@ fun AttachmentPreview(att: GroupChatAttachment, isEn: Boolean) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        if (bodyFile != null) {
+            Row {
+                if (att.effectiveKind == "image") {
+                    TextButton(onClick = { showImage = true }) {
+                        Text(AppLang.bi(isEn, "查看原图", "View original"))
+                    }
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                saveMediaFileToGalleryOrDownloads(
+                                    context, bodyFile,
+                                    att.name ?: "musemux-file",
+                                    att.mimeType, att.effectiveKind, isEn,
+                                )
+                            }
+                        }.onSuccess { onShowMessage(it) }
+                            .onFailure {
+                                onShowMessage(
+                                    AppLang.bi(isEn, "保存失败：", "Save failed: ") +
+                                        (it.message ?: ""),
+                                )
+                            }
+                    }
+                }) {
+                    Text(
+                        if (att.effectiveKind == "file") {
+                            AppLang.bi(isEn, "保存到下载目录", "Save to Downloads")
+                        } else {
+                            AppLang.bi(isEn, "保存到相册", "Save to gallery")
+                        },
+                    )
+                }
+            }
+        } else {
+            Text(
+                AppLang.bi(
+                    isEn,
+                    "本体未在本机（开启产物同步或连 Mac 远程查看可下载）",
+                    "Body not on this device (enable artifact sync or open via Mac remote)",
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (showImage && bodyFile != null) {
+        LocalImagePreviewDialog(
+            file = bodyFile,
+            name = att.name ?: "musemux-image",
+            mimeType = att.mimeType,
+            isEn = isEn,
+            onDismiss = { showImage = false },
+            onShowMessage = onShowMessage,
+        )
     }
 }
 
@@ -191,6 +291,11 @@ fun ArtifactPreview(
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showImage by remember(art.id) { mutableStateOf(false) }
+    val bodyFile = remember(art.id, art.localPath, art.dataUrl) {
+        localMediaBodyFile(context, art.localPath, art.dataUrl, art.name)
+    }
     var pendingSave by remember { mutableStateOf<GroupArtifact?>(null) }
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("*/*"),
@@ -268,16 +373,51 @@ fun ArtifactPreview(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (art.localPath != null && art.saveError.isNullOrBlank()) {
+        if (bodyFile != null && art.saveError.isNullOrBlank()) {
             Row {
-                TextButton(onClick = {
-                    pendingSave = art
-                    saveLauncher.launch(art.name ?: "artifact-${art.id}")
-                }) {
-                    Text(AppLang.bi(isEn, "保存到…", "Save to…"))
+                if (art.kind == "image") {
+                    TextButton(onClick = { showImage = true }) {
+                        Text(AppLang.bi(isEn, "查看原图", "View original"))
+                    }
                 }
                 TextButton(onClick = {
-                    val file = File(art.localPath)
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                saveMediaFileToGalleryOrDownloads(
+                                    context, bodyFile,
+                                    art.name ?: "musemux-file",
+                                    art.mimeType ?: "application/octet-stream",
+                                    art.kind, isEn,
+                                )
+                            }
+                        }.onSuccess { onShowMessage(it) }
+                            .onFailure {
+                                onShowMessage(
+                                    AppLang.bi(isEn, "保存失败：", "Save failed: ") +
+                                        (it.message ?: ""),
+                                )
+                            }
+                    }
+                }) {
+                    Text(
+                        if (art.kind == "file") {
+                            AppLang.bi(isEn, "保存到下载目录", "Save to Downloads")
+                        } else {
+                            AppLang.bi(isEn, "保存到相册", "Save to gallery")
+                        },
+                    )
+                }
+                if (art.localPath != null) {
+                    TextButton(onClick = {
+                        pendingSave = art
+                        saveLauncher.launch(art.name ?: "artifact-${art.id}")
+                    }) {
+                        Text(AppLang.bi(isEn, "保存到…", "Save to…"))
+                    }
+                }
+                TextButton(onClick = {
+                    val file = bodyFile
                     runCatching {
                         val uri = FileProvider.getUriForFile(
                             context, "${context.packageName}.fileprovider", file,
@@ -306,6 +446,16 @@ fun ArtifactPreview(
                 }
             }
         }
+    }
+    if (showImage && bodyFile != null) {
+        LocalImagePreviewDialog(
+            file = bodyFile,
+            name = art.name ?: "musemux-image",
+            mimeType = art.mimeType ?: "image/jpeg",
+            isEn = isEn,
+            onDismiss = { showImage = false },
+            onShowMessage = onShowMessage,
+        )
     }
 }
 

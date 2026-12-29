@@ -779,3 +779,274 @@ extension AppController {
     }
   }
 }
+
+// MARK: - Remote media download (1.13.11, Mac -> bound phone)
+//
+// Group/direct messages carry artifacts (member-generated) and
+// attachments (user-sent). Until 1.13.10 the phone only received
+// metadata plus a small inline image (<=180k chars): videos and
+// files live under artifacts/ on the Mac with no URL, so the phone
+// showed "仅在 Mac 上" and could neither preview nor download them.
+// 1.13.11 adds bound-device-only mediaInfo/mediaChunk RPCs: the
+// phone references a file by (containerKind, containerId,
+// messageId, source, fileId) — never a Mac path — and pulls it in
+// 192KiB chunks over the E2E channel (relay or LAN-bound), with
+// per-chunk + whole-file sha256 so it can resume after a drop.
+// Local paths are canonicalised and must stay under artifacts/;
+// logs carry kind/size only, never names or content.
+
+/// Whole-file sha cache keyed by path+size+mtime: mediaChunk
+/// resolves per chunk and must not re-hash a 40MB video 200+ times.
+@MainActor
+private var remoteMediaShaCache: [String: String] = [:]
+
+struct RemoteMediaResolved {
+  var kind: String
+  var name: String
+  var mimeType: String
+  var sizeBytes: Int
+  var sha256: String
+  /// Verified local file under artifacts/ (nil for inline bodies).
+  var fileUrl: URL?
+  /// Decoded inline body (small images stored as dataUrl).
+  var inlineData: Data?
+}
+
+extension AppController {
+  /// Phone-facing file list for one message: metadata + download
+  /// reference for every artifact/attachment. Never localPath.
+  func remoteMediaFilesPayload(
+    containerKind: String, containerId: String, message m: GroupChatMessage
+  ) -> [[String: Any]] {
+    var files: [[String: Any]] = []
+    for a in m.artifacts ?? [] {
+      var f: [String: Any] = [
+        "kind": a.kind, "source": "artifact", "fileId": a.id,
+        "containerKind": containerKind, "containerId": containerId,
+        "messageId": m.id,
+      ]
+      if let n = a.name { f["name"] = n }
+      if let u = a.url { f["url"] = u }
+      if let sz = a.sizeBytes { f["sizeBytes"] = sz }
+      if let mime = a.mimeType { f["mimeType"] = mime }
+      if let sha = a.sha256 { f["sha256"] = sha }
+      if let e = a.saveError, !e.isEmpty { f["saveError"] = e }
+      if a.kind == "image", let d = a.dataUrl,
+         d.hasPrefix("data:image/"), d.count <= 180_000 {
+        f["imageDataUrl"] = d
+      }
+      f["downloadable"] = (a.saveError ?? "").isEmpty
+        && (a.localPath != nil || !(a.dataUrl ?? "").isEmpty)
+      files.append(f)
+    }
+    for att in m.attachments ?? [] {
+      var f: [String: Any] = [
+        "kind": att.effectiveKind, "source": "attachment",
+        "fileId": att.id, "name": att.name,
+        "containerKind": containerKind, "containerId": containerId,
+        "messageId": m.id, "mimeType": att.mimeType,
+      ]
+      if let sz = att.sizeBytes { f["sizeBytes"] = sz }
+      if let sha = att.sha256 { f["sha256"] = sha }
+      if att.effectiveKind == "image",
+         att.dataUrl.hasPrefix("data:image/"),
+         att.dataUrl.count <= 180_000 {
+        f["imageDataUrl"] = att.dataUrl
+      }
+      f["downloadable"] = att.localPath != nil || !att.dataUrl.isEmpty
+      files.append(f)
+    }
+    return Array(files.prefix(12))
+  }
+
+  private func remoteMediaMessage(
+    containerKind: String, containerId: String, messageId: String
+  ) throws -> GroupChatMessage {
+    guard ["group", "direct"].contains(containerKind),
+          !containerId.isEmpty, containerId.count <= 128,
+          !messageId.isEmpty, messageId.count <= 128 else {
+      throw AppError("invalid_params: 媒体引用无效")
+    }
+    // Local-only containers stay invisible to other devices (1.13.8).
+    if containerKind == "group" {
+      guard let g = store.groupChats.first(
+        where: { $0.id == containerId && $0.syncToOtherDevices }),
+        let m = g.messages.first(where: { $0.id == messageId }) else {
+        throw AppError("not_found: 群聊或消息不存在（可能已关闭同步）")
+      }
+      return m
+    }
+    guard let c = store.directChats.first(
+      where: { $0.id == containerId && $0.syncToOtherDevices }),
+      let m = c.messages.first(where: { $0.id == messageId }) else {
+      throw AppError("not_found: 单聊或消息不存在（可能已关闭同步）")
+    }
+    return m
+  }
+
+  /// Canonical path check: the stored localPath must resolve inside
+  /// userDataDir/artifacts (symlinks resolved on both sides), so a
+  /// tampered store record can never turn media download into an
+  /// arbitrary-file read.
+  private func remoteMediaSafeFileUrl(_ localPath: String) -> URL? {
+    let root = userDataDir.appendingPathComponent("artifacts", isDirectory: true)
+      .resolvingSymlinksInPath().standardizedFileURL
+    let url = URL(fileURLWithPath: localPath)
+      .resolvingSymlinksInPath().standardizedFileURL
+    guard url.path.hasPrefix(root.path + "/") else { return nil }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+          !isDir.boolValue else { return nil }
+    return url
+  }
+
+  private func remoteMediaResolve(
+    params: [String: Any]
+  ) throws -> RemoteMediaResolved {
+    let containerKind = (params["containerKind"] as? String) ?? ""
+    let containerId = (params["containerId"] as? String) ?? ""
+    let messageId = (params["messageId"] as? String) ?? ""
+    let source = (params["source"] as? String) ?? ""
+    let fileId = (params["fileId"] as? String) ?? ""
+    guard ["artifact", "attachment"].contains(source),
+          !fileId.isEmpty, fileId.count <= 128 else {
+      throw AppError("invalid_params: 媒体引用无效")
+    }
+    let m = try remoteMediaMessage(
+      containerKind: containerKind, containerId: containerId,
+      messageId: messageId)
+    var kind = "file"
+    var name = ""
+    var mime = ""
+    var localPath: String?
+    var dataUrl: String?
+    var declaredSha: String?
+    if source == "artifact" {
+      guard let a = (m.artifacts ?? []).first(where: { $0.id == fileId }) else {
+        throw AppError("not_found: 该产物不存在")
+      }
+      if let e = a.saveError, !e.isEmpty {
+        throw AppError("media_unavailable: 产物本体取回失败：\(e)")
+      }
+      kind = a.kind
+      name = a.name ?? ""
+      mime = a.mimeType ?? ""
+      localPath = a.localPath
+      dataUrl = a.dataUrl
+      declaredSha = a.sha256
+      if localPath == nil, (dataUrl ?? "").isEmpty, a.url != nil {
+        throw AppError("media_remote_only: 该文件只有远程链接，Mac 上没有本体，请用链接下载")
+      }
+    } else {
+      guard let att = (m.attachments ?? []).first(where: { $0.id == fileId }) else {
+        throw AppError("not_found: 该附件不存在")
+      }
+      kind = att.effectiveKind
+      name = att.name
+      mime = att.mimeType
+      localPath = att.localPath
+      dataUrl = att.dataUrl.isEmpty ? nil : att.dataUrl
+      declaredSha = att.sha256
+    }
+    if name.isEmpty {
+      let ext = mime.split(separator: "/").last.map(String.init) ?? "bin"
+      name = "musemux-\(kind).\(ext)"
+    }
+    name = String(name.prefix(120))
+    if mime.isEmpty { mime = p1MimeForFileName(name) }
+    if let localPath {
+      guard let url = remoteMediaSafeFileUrl(localPath) else {
+        throw AppError("media_unavailable: 文件本体不在 Mac 上（可能已清理或尚未同步），无法下载")
+      }
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+      let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+      guard size > 0 else {
+        throw AppError("media_unavailable: 文件本体为空，无法下载")
+      }
+      guard size <= P1_ATTACH_TOTAL_MAX_BYTES else {
+        throw AppError("media_too_large: 文件超过 200MB，无法经手机通道下载，请回 Mac 保存")
+      }
+      let mtime = (attrs?[.modificationDate] as? Date)?
+        .timeIntervalSince1970 ?? 0
+      let cacheKey = "\(url.path)|\(size)|\(mtime)"
+      let sha: String
+      if let cached = remoteMediaShaCache[cacheKey] {
+        sha = cached
+      } else if let computed = p1Sha256HexOfFile(url) {
+        if remoteMediaShaCache.count > 64 {
+          remoteMediaShaCache.removeAll()
+        }
+        remoteMediaShaCache[cacheKey] = computed
+        sha = computed
+      } else {
+        throw AppError("media_unavailable: 文件读取失败，无法下载")
+      }
+      if let declaredSha, !declaredSha.isEmpty,
+         declaredSha.lowercased() != sha {
+        throw AppError("media_checksum: Mac 上文件哈希与记录不一致，文件可能损坏，已拒绝下载")
+      }
+      return RemoteMediaResolved(
+        kind: kind, name: name, mimeType: mime, sizeBytes: size,
+        sha256: sha, fileUrl: url, inlineData: nil)
+    }
+    if let dataUrl, let comma = dataUrl.firstIndex(of: ",") {
+      let b64 = String(dataUrl[dataUrl.index(after: comma)...])
+      guard b64.count <= 90_000_000,
+            let data = Data(base64Encoded: b64), !data.isEmpty else {
+        throw AppError("media_unavailable: 内嵌文件数据损坏，无法下载")
+      }
+      let sha = p1Sha256Hex(data)
+      if let declaredSha, !declaredSha.isEmpty,
+         declaredSha.lowercased() != sha {
+        throw AppError("media_checksum: 文件哈希与记录不一致，已拒绝下载")
+      }
+      return RemoteMediaResolved(
+        kind: kind, name: name, mimeType: mime, sizeBytes: data.count,
+        sha256: sha, fileUrl: nil, inlineData: data)
+    }
+    throw AppError("media_unavailable: 文件本体不在 Mac 上，无法下载")
+  }
+
+  func remoteMediaInfo(params: [String: Any]) throws -> [String: Any] {
+    let r = try remoteMediaResolve(params: params)
+    return [
+      "kind": r.kind, "name": r.name, "mimeType": r.mimeType,
+      "sizeBytes": r.sizeBytes, "sha256": r.sha256,
+      "chunkBytes": RemoteAttachmentCore.chunkBytes,
+      "totalChunks": RemoteAttachmentCore.chunkCount(sizeBytes: r.sizeBytes),
+    ]
+  }
+
+  func remoteMediaChunk(params: [String: Any]) throws -> [String: Any] {
+    let r = try remoteMediaResolve(params: params)
+    let index = (params["index"] as? NSNumber)?.intValue ?? -1
+    guard let expected = RemoteAttachmentCore.expectedChunkBytes(
+      sizeBytes: r.sizeBytes, index: index) else {
+      throw AppError("invalid_params: 分片序号超出范围")
+    }
+    let offset = index * RemoteAttachmentCore.chunkBytes
+    let data: Data
+    if let url = r.fileUrl {
+      let handle = try FileHandle(forReadingFrom: url)
+      defer { try? handle.close() }
+      try handle.seek(toOffset: UInt64(offset))
+      guard let chunk = try handle.read(upToCount: expected),
+            chunk.count == expected else {
+        throw AppError("media_unavailable: 文件读取中断，请重试（已下载分片可续传）")
+      }
+      data = chunk
+    } else if let inline = r.inlineData {
+      data = inline.subdata(in: offset..<(offset + expected))
+    } else {
+      throw AppError("media_unavailable: 文件本体不在 Mac 上，无法下载")
+    }
+    return [
+      "index": index,
+      "dataBase64": data.base64EncodedString(),
+      "chunkSha256": p1Sha256Hex(data),
+      "sizeBytes": r.sizeBytes,
+      "sha256": r.sha256,
+      "totalChunks": RemoteAttachmentCore.chunkCount(sizeBytes: r.sizeBytes),
+    ]
+  }
+}

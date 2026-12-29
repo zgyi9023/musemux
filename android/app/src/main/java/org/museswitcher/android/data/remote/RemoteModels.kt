@@ -268,7 +268,25 @@ data class RemoteReplyFile(
     val name: String = "",
     val sizeBytes: Long = 0L,
     val url: String? = null,
-)
+    val fileId: String = "",
+    val source: String = "",
+    val containerKind: String = "",
+    val containerId: String = "",
+    val messageId: String = "",
+    val mimeType: String = "",
+    val sha256: String? = null,
+    val downloadable: Boolean = false,
+    val saveError: String? = null,
+    val imageDataUrl: String? = null,
+) {
+    fun toGroupFile(): RemoteGroupFile = RemoteGroupFile(
+        kind = kind, name = name, sizeBytes = sizeBytes, url = url,
+        imageDataUrl = imageDataUrl, fileId = fileId, source = source,
+        containerKind = containerKind, containerId = containerId,
+        messageId = messageId, mimeType = mimeType, sha256 = sha256,
+        downloadable = downloadable, saveError = saveError,
+    )
+}
 
 data class RemoteConfirmationOption(
     val label: String = "",
@@ -670,7 +688,55 @@ data class RemoteGroupFile(
     val url: String? = null,
     /** Small inline image (data: URL, Mac caps it) for direct preview. */
     val imageDataUrl: String? = null,
+    // 1.13.11 download reference (Mac -> phone media chunks). The
+    // phone never sees a Mac path; it pulls bytes by this reference
+    // over the bound-device E2E channel.
+    val fileId: String = "",
+    /** artifact | attachment */
+    val source: String = "",
+    /** group | direct */
+    val containerKind: String = "",
+    val containerId: String = "",
+    val messageId: String = "",
+    val mimeType: String = "",
+    val sha256: String? = null,
+    val downloadable: Boolean = false,
+    val saveError: String? = null,
+) {
+    val hasDownloadRef: Boolean
+        get() = downloadable && fileId.isNotBlank() &&
+            containerId.isNotBlank() && messageId.isNotBlank() &&
+            source in setOf("artifact", "attachment")
+    /** Stable per-file key for UI download state / cache. */
+    val mediaKey: String
+        get() = "$containerKind|$containerId|$messageId|$source|$fileId"
+}
+
+data class RemoteDirectChat(
+    val id: String,
+    val title: String,
+    val memberName: String = "",
+    val messageCount: Int = 0,
+    val lastPreview: String = "",
+    val memoryIsolated: Boolean = false,
 )
+
+/** Strip any directory part / control chars from a media file name
+ *  before it touches MediaStore or the filesystem. */
+fun sanitizeMediaFileName(raw: String, fallback: String = "musemux-file"): String {
+    val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        .filter { it.code >= 32 && it != ':' && it != '*' && it != '?' &&
+            it != '"' && it != '<' && it != '>' && it != '|' }
+        .trim().trim('.')
+    return base.take(120).ifBlank { fallback }
+}
+
+/** Resume point: whole chunks already on disk (a torn tail chunk is
+ *  discarded and re-fetched). */
+fun mediaResumeStartChunk(partBytes: Long, chunkBytes: Long, totalChunks: Int): Int {
+    if (partBytes <= 0 || chunkBytes <= 0 || totalChunks <= 0) return 0
+    return minOf((partBytes / chunkBytes).toInt(), totalChunks)
+}
 
 data class RemoteGroupMessage(
     val id: String,
@@ -690,6 +756,8 @@ data class RemoteGroupDetail(
     /** Mac group workflow: parallel / commander / review / a2a_relay. */
     val workflowMode: String = "parallel",
     val memoryIsolated: Boolean = false,
+    /** group | direct (1.13.11: direct chats reuse this detail). */
+    val containerKind: String = "group",
     val messages: List<RemoteGroupMessage> = emptyList(),
     val loading: Boolean = false,
     val error: String? = null,

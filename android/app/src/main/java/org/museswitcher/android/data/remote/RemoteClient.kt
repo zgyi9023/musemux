@@ -97,6 +97,7 @@ data class RemoteUiState(
     // Remote-host UI (1.12.0): Mac accounts/groups/chat mirrored live.
     val accounts: List<RemoteAccount> = emptyList(),
     val groupChats: List<RemoteGroupChat> = emptyList(),
+    val directChats: List<RemoteDirectChat> = emptyList(),
     val hostActiveAccountId: String? = null,
     val selectedAccountId: String? = null,
     val chat: RemoteChatState? = null,
@@ -1420,7 +1421,9 @@ class RemoteController(
                 method == "relay.loginSyncCommands" ||
                 method == "relay.loginSyncAck" ||
                 // 1.13.9: attachment bytes never travel plaintext LAN.
-                method.startsWith("relay.attachment")
+                method.startsWith("relay.attachment") ||
+                // 1.13.11: media download bytes likewise.
+                method.startsWith("relay.media")
             ) {
                 return rpcLanBound(lan, method, params)
             }
@@ -1706,8 +1709,10 @@ class RemoteController(
                 return rpcLan(lan, method, params)
             }
             throw RemoteException(
-                if (method.startsWith("relay.attachment")) {
-                    "附件发送需要已绑定设备加密通道：请先在 Mac「手机互联」点「添加设备」，" +
+                if (method.startsWith("relay.attachment") ||
+                    method.startsWith("relay.media")
+                ) {
+                    "附件发送/媒体下载需要已绑定设备加密通道：请先在 Mac「手机互联」点「添加设备」，" +
                         "用手机扫公网中继配对码完成一次绑定；绑定后局域网直连或公网中继均可" +
                         "端到端加密发送附件（不会走明文通道）"
                 } else if (method.startsWith("relay.loginSync")) {
@@ -2891,6 +2896,18 @@ class RemoteController(
                 memoryIsolated = obj.bool("memoryIsolated") ?: false,
             )
         } ?: emptyList()
+        val directs = (data["directChats"] as? JsonArray)?.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id") ?: return@mapNotNull null
+            RemoteDirectChat(
+                id = id,
+                title = obj.str("title") ?: id,
+                memberName = obj.str("memberName") ?: "",
+                messageCount = obj.int("messageCount") ?: 0,
+                lastPreview = obj.str("lastPreview") ?: "",
+                memoryIsolated = obj.bool("memoryIsolated") ?: false,
+            )
+        } ?: emptyList()
         _state.update { state ->
             // Keep the phone's selection; only adopt the Mac's active
             // account when nothing is selected yet (first connect).
@@ -2903,6 +2920,7 @@ class RemoteController(
             state.copy(
                 accounts = accounts,
                 groupChats = groups,
+                directChats = directs,
                 hostActiveAccountId = data.str("activeAccountId"),
                 selectedAccountId = selected,
                 lastSyncAtMs = System.currentTimeMillis(),
@@ -3226,6 +3244,10 @@ class RemoteController(
     }
 
     suspend fun refreshGroupDetail() {
+        if (_state.value.groupDetail?.containerKind == "direct") {
+            refreshDirectDetail()
+            return
+        }
         val groupId = _state.value.selectedGroupId ?: return
         if (!isConnected) return
         runCatching {
@@ -3240,14 +3262,7 @@ class RemoteController(
                 val obj = el as? JsonObject ?: return@mapNotNull null
                 val files = (obj["files"] as? JsonArray)?.mapNotNull { f ->
                     val fo = f as? JsonObject ?: return@mapNotNull null
-                    RemoteGroupFile(
-                        kind = fo.str("kind") ?: "",
-                        name = fo.str("name") ?: "",
-                        sizeBytes = fo.long("sizeBytes") ?: 0L,
-                        url = fo.str("url"),
-                        imageDataUrl = fo.str("imageDataUrl")
-                            ?.takeIf { it.startsWith("data:image/") },
-                    )
+                    parseRemoteGroupFile(fo)
                 } ?: emptyList()
                 RemoteGroupMessage(
                     id = obj.str("id") ?: "",
@@ -3305,8 +3320,289 @@ class RemoteController(
                     _state.value.sendingGroup
                 delay(if (busy) 3_000 else 10_000)
                 if (_state.value.selectedGroupId == null) break
-                if (isConnected) refreshGroupDetail()
+                if (isConnected) {
+                    if (_state.value.groupDetail?.containerKind == "direct") {
+                        refreshDirectDetail()
+                    } else {
+                        refreshGroupDetail()
+                    }
+                }
             }
+        }
+    }
+
+    private fun parseRemoteGroupFile(fo: JsonObject): RemoteGroupFile =
+        RemoteGroupFile(
+            kind = fo.str("kind") ?: "",
+            name = fo.str("name") ?: "",
+            sizeBytes = fo.long("sizeBytes") ?: 0L,
+            url = fo.str("url"),
+            imageDataUrl = fo.str("imageDataUrl")
+                ?.takeIf { it.startsWith("data:image/") },
+            fileId = fo.str("fileId") ?: "",
+            source = fo.str("source") ?: "",
+            containerKind = fo.str("containerKind") ?: "",
+            containerId = fo.str("containerId") ?: "",
+            messageId = fo.str("messageId") ?: "",
+            mimeType = fo.str("mimeType") ?: "",
+            sha256 = fo.str("sha256"),
+            downloadable = fo.bool("downloadable") ?: false,
+            saveError = fo.str("saveError"),
+        )
+
+    /** Open a Mac direct chat read-only (1.13.11): history + media
+     *  download; sending stays on the account/dispatch paths. */
+    fun openDirect(chatId: String) {
+        val summary = _state.value.directChats.firstOrNull { it.id == chatId }
+        _state.update {
+            it.copy(
+                selectedGroupId = chatId,
+                groupDetail = RemoteGroupDetail(
+                    id = chatId,
+                    name = summary?.title ?: chatId,
+                    memberNames = listOfNotNull(
+                        summary?.memberName?.takeIf { n -> n.isNotBlank() },
+                    ),
+                    memoryIsolated = summary?.memoryIsolated ?: false,
+                    containerKind = "direct",
+                    loading = true,
+                ),
+            )
+        }
+        chatPollJob?.cancel()
+        scope.launch { refreshDirectDetail() }
+        startGroupPolling()
+    }
+
+    suspend fun refreshDirectDetail() {
+        val detail = _state.value.groupDetail ?: return
+        if (detail.containerKind != "direct") return
+        val chatId = detail.id
+        if (!isConnected) return
+        runCatching {
+            val data = rpc(
+                "relay.getDirect",
+                buildJsonObject { put("chatId", chatId) },
+            )
+            val messages = (data["messages"] as? JsonArray)?.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val files = (obj["files"] as? JsonArray)?.mapNotNull { f ->
+                    (f as? JsonObject)?.let { parseRemoteGroupFile(it) }
+                } ?: emptyList()
+                RemoteGroupMessage(
+                    id = obj.str("id") ?: "",
+                    role = obj.str("role") ?: "",
+                    senderName = obj.str("senderName") ?: "",
+                    content = (obj.str("content") ?: "").take(20_000),
+                    status = obj.str("status") ?: "",
+                    createdAtMs = obj.long("createdAtMs") ?: 0L,
+                    error = obj.str("error"),
+                    files = files,
+                )
+            } ?: emptyList()
+            _state.update { state ->
+                if (state.groupDetail?.id != chatId) return@update state
+                state.copy(
+                    groupDetail = state.groupDetail.copy(
+                        name = data.str("name") ?: state.groupDetail.name,
+                        messages = messages,
+                        loading = false,
+                        error = null,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }.onFailure { e ->
+            _state.update { state ->
+                val d = state.groupDetail
+                if (d?.id == chatId) {
+                    state.copy(
+                        groupDetail = d.copy(
+                            loading = false,
+                            error = e.message ?: "读取单聊失败",
+                        ),
+                    )
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    // ---- media download (1.13.11, Mac -> phone) -------------------------
+    // Chunked pull over the bound-device E2E channel (relay or
+    // LAN-bound; never plaintext). Partial files persist in cache so
+    // a dropped connection resumes from the last whole chunk instead
+    // of restarting; per-chunk + whole-file sha256 are verified.
+
+    data class DownloadedMedia(
+        val file: File,
+        val name: String,
+        val mimeType: String,
+        val kind: String,
+        val sizeBytes: Long,
+    )
+
+    private fun sha256HexOfFile(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun downloadMedia(
+        ref: RemoteGroupFile,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): DownloadedMedia {
+        require(ref.hasDownloadRef) {
+            ref.saveError?.let { "该文件本体取回失败：$it" }
+                ?: "该文件在 Mac 上没有可下载本体（旧版本 Mac 或仅远程链接）"
+        }
+        if (!isConnected) throw RemoteException("电脑离线，无法下载（已下载部分保留，重连后可续传）")
+        val params = buildJsonObject {
+            put("containerKind", ref.containerKind)
+            put("containerId", ref.containerId)
+            put("messageId", ref.messageId)
+            put("source", ref.source)
+            put("fileId", ref.fileId)
+        }
+        val info = rpcBoundE2ee("relay.mediaInfo", params)
+        val total = info.long("sizeBytes") ?: 0L
+        val sha = (info.str("sha256") ?: "").lowercase()
+        val chunkBytes = (info.long("chunkBytes") ?: 0L).takeIf { it > 0 }
+            ?: throw RemoteException("Mac 返回的媒体信息无效")
+        val totalChunks = info.int("totalChunks") ?: 0
+        val name = sanitizeMediaFileName(
+            info.str("name") ?: ref.name.ifBlank { "musemux-file" },
+        )
+        val mime = info.str("mimeType") ?: ref.mimeType
+        val kind = info.str("kind") ?: ref.kind
+        require(total > 0 && totalChunks > 0 && sha.length == 64) {
+            "Mac 返回的媒体信息无效"
+        }
+        return withContext(Dispatchers.IO) {
+            val dir = File(appContext.cacheDir, "remote-media")
+                .apply { mkdirs() }
+            val key = sha256Hex(ref.mediaKey.toByteArray(Charsets.UTF_8))
+                .take(32)
+            val ext = name.substringAfterLast('.', "")
+                .filter { it.isLetterOrDigit() }.take(8)
+            val finalFile = File(dir, if (ext.isEmpty()) key else "$key.$ext")
+            if (finalFile.isFile && finalFile.length() == total &&
+                sha256HexOfFile(finalFile) == sha
+            ) {
+                onProgress(total, total)
+                return@withContext DownloadedMedia(
+                    finalFile, name, mime, kind, total,
+                )
+            }
+            val part = File(dir, "$key.part")
+            val meta = File(dir, "$key.meta")
+            val metaText = "$total|$sha"
+            if (part.isFile && runCatching { meta.readText() }
+                    .getOrNull() != metaText
+            ) {
+                part.delete()
+            }
+            meta.writeText(metaText)
+            var startChunk = mediaResumeStartChunk(
+                if (part.isFile) part.length() else 0L,
+                chunkBytes, totalChunks,
+            )
+            if (startChunk >= totalChunks) {
+                // All chunks present but final verify never ran (app
+                // killed): verify now, else restart cleanly.
+                if (part.isFile && part.length() == total &&
+                    sha256HexOfFile(part) == sha
+                ) {
+                    part.renameTo(finalFile)
+                    meta.delete()
+                    onProgress(total, total)
+                    return@withContext DownloadedMedia(
+                        finalFile, name, mime, kind, total,
+                    )
+                }
+                part.delete()
+                startChunk = 0
+            }
+            var downloaded = startChunk * chunkBytes
+            onProgress(downloaded, total)
+            try {
+                java.io.RandomAccessFile(part, "rw").use { raf ->
+                    raf.setLength(downloaded)
+                    raf.seek(downloaded)
+                    for (index in startChunk until totalChunks) {
+                        val expected = minOf(
+                            chunkBytes, total - index * chunkBytes,
+                        ).toInt()
+                        var lastError: Exception? = null
+                        var written = false
+                        for (attempt in 0 until 3) {
+                            try {
+                                val chunkParams = buildJsonObject {
+                                    put("containerKind", ref.containerKind)
+                                    put("containerId", ref.containerId)
+                                    put("messageId", ref.messageId)
+                                    put("source", ref.source)
+                                    put("fileId", ref.fileId)
+                                    put("index", index)
+                                }
+                                val data = rpcBoundE2ee(
+                                    "relay.mediaChunk", chunkParams,
+                                )
+                                val b64 = data.str("dataBase64")
+                                    ?: throw RemoteException("分片数据缺失")
+                                val bytes = Base64.decode(
+                                    b64, Base64.DEFAULT,
+                                )
+                                require(bytes.size == expected) {
+                                    "分片大小不符（期望 ${expected}B，实际 ${bytes.size}B）"
+                                }
+                                val chunkSha = data.str("chunkSha256")
+                                if (!chunkSha.isNullOrBlank()) {
+                                    require(
+                                        sha256Hex(bytes)
+                                            .equals(chunkSha, true),
+                                    ) { "分片校验失败" }
+                                }
+                                raf.write(bytes)
+                                written = true
+                                break
+                            } catch (e: Exception) {
+                                lastError = e
+                                if (attempt < 2) delay(800L * (attempt + 1))
+                            }
+                        }
+                        if (!written) {
+                            throw RemoteException(
+                                "下载中断（${lastError?.message ?: "网络错误"}）；" +
+                                    "已下载 ${downloaded / 1024}KB/${total / 1024}KB，" +
+                                    "点重试从断点续传",
+                            )
+                        }
+                        downloaded += expected
+                        onProgress(downloaded, total)
+                    }
+                }
+            } catch (e: Exception) {
+                // Keep .part + .meta: retry resumes, never restarts.
+                throw e
+            }
+            require(part.length() == total) { "下载大小校验失败，请重试续传" }
+            require(sha256HexOfFile(part) == sha) {
+                part.delete(); meta.delete()
+                "文件哈希校验失败，已丢弃损坏分片，请重新下载"
+            }
+            finalFile.delete()
+            require(part.renameTo(finalFile)) { "下载文件落盘失败" }
+            meta.delete()
+            DownloadedMedia(finalFile, name, mime, kind, total)
         }
     }
 

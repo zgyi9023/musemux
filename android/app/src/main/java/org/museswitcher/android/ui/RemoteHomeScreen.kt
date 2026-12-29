@@ -546,8 +546,8 @@ fun RemoteHomeScreen(
                                 Text(
                                     AppLang.bi(
                                         isEn,
-                                        "群聊 (${ui.groupChats.size})",
-                                        "Groups (${ui.groupChats.size})",
+                                        "群聊/单聊 (${ui.groupChats.size + ui.directChats.size})",
+                                        "Groups/Directs (${ui.groupChats.size + ui.directChats.size})",
                                     ),
                                 )
                             }
@@ -1162,7 +1162,9 @@ fun RemoteHomeScreen(
                 if (paired) {
                     Column(modifier = Modifier.navigationBarsPadding()) {
                         when {
-                            ui.selectedGroupId != null -> GroupComposer(
+                            ui.selectedGroupId != null &&
+                                ui.groupDetail?.containerKind != "direct" ->
+                                GroupComposer(
                                 controller = controller,
                                 connected = connected,
                                 isEn = isEn,
@@ -1307,6 +1309,8 @@ fun RemoteHomeScreen(
                     )
                     showGroups -> GroupListView(
                         groups = ui.groupChats,
+                        directs = ui.directChats,
+                        onOpenDirect = { controller.openDirect(it) },
                         accounts = ui.accounts,
                         connected = connected,
                         isEn = isEn,
@@ -2399,6 +2403,9 @@ private fun ComposerBar(
 @Composable
 private fun GroupListView(
     groups: List<RemoteGroupChat>,
+    directs: List<org.museswitcher.android.data.remote.RemoteDirectChat> =
+        emptyList(),
+    onOpenDirect: (String) -> Unit = {},
     accounts: List<RemoteAccount>,
     connected: Boolean,
     isEn: Boolean,
@@ -2548,7 +2555,7 @@ private fun GroupListView(
                 Text(AppLang.bi(isEn, "新建群", "New"))
             }
         }
-        if (groups.isEmpty()) {
+        if (groups.isEmpty() && directs.isEmpty()) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -2578,6 +2585,100 @@ private fun GroupListView(
                     .fillMaxSize()
                     .padding(horizontal = 14.dp, vertical = 4.dp),
             ) {
+                if (directs.isNotEmpty()) {
+                    item {
+                        Text(
+                            AppLang.bi(isEn, "单聊（Mac 同步，可看图/视频/下载附件）", "Direct chats (synced from Mac; media downloadable)"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(directs, key = { "direct-" + it.id }) { direct ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(12.dp),
+                            tonalElevation = 1.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(12.dp),
+                                )
+                                .clickable { onOpenDirect(direct.id) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Default.Chat,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        direct.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            direct.memberName.takeIf {
+                                                it.isNotBlank()
+                                            },
+                                            AppLang.bi(
+                                                isEn,
+                                                "${direct.messageCount} 条消息",
+                                                "${direct.messageCount} messages",
+                                            ),
+                                        ).joinToString(" · "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (direct.lastPreview.isNotBlank()) {
+                                        Text(
+                                            direct.lastPreview,
+                                            style = MaterialTheme.typography
+                                                .labelSmall,
+                                            color = MaterialTheme.colorScheme
+                                                .onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Text(
+                            AppLang.bi(isEn, "群聊", "Groups"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
                 items(groups, key = { it.id }) { group ->
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
@@ -2809,7 +2910,20 @@ private fun GroupDetailView(
             }
         }
         HorizontalDivider(thickness = 0.5.dp)
-        if (detail != null) {
+        if (detail != null && detail.containerKind == "direct") {
+            Text(
+                AppLang.bi(
+                    isEn,
+                    "单聊同步视图：可预览/播放/下载附件；发送请用账号页或派活。",
+                    "Direct chat (synced): preview/play/download media here; send via account page or dispatch.",
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+            HorizontalDivider(thickness = 0.5.dp)
+        }
+        if (detail != null && detail.containerKind != "direct") {
             GroupWorkflowBar(
                 controller = controller,
                 workflowMode = normalizeGroupWorkflow(detail.workflowMode),
@@ -2975,86 +3089,23 @@ private fun GroupDetailView(
                                 }
                             }
                             msg.files.forEach { file ->
-                                val imageSrc = file.imageDataUrl ?: file.url
-                                    ?.takeIf { isImageUrl(it) }
-                                if (imageSrc != null) {
-                                    Box(
-                                        modifier = Modifier.padding(
-                                            start = if (msg.role == "user") {
-                                                0.dp
-                                            } else {
-                                                42.dp
-                                            },
-                                            top = 6.dp,
-                                        ),
-                                    ) {
-                                        RemoteImageThumb(
-                                            src = imageSrc,
-                                            onClick = { onPreviewImage(imageSrc) },
-                                        )
-                                    }
-                                } else if (file.name.isNotBlank() || file.url != null) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.surfaceVariant,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .padding(
-                                                start = if (msg.role == "user") {
-                                                    0.dp
-                                                } else {
-                                                    42.dp
-                                                },
-                                                top = 6.dp,
-                                            )
-                                            .clickable(enabled = file.url != null) {
-                                                val url = file.url ?: return@clickable
-                                                downloadUrl(
-                                                    context, url,
-                                                    file.name.ifBlank { "musemux-file" },
-                                                )
-                                                onShowMessage(
-                                                    AppLang.bi(
-                                                        isEn,
-                                                        "已开始下载 ${file.name}",
-                                                        "Downloading ${file.name}",
-                                                    ),
-                                                )
-                                            },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(
-                                                horizontal = 10.dp, vertical = 8.dp,
-                                            ),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Download,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                                tint = MaterialTheme.colorScheme.primary,
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = file.name.ifBlank { file.kind } +
-                                                    if (file.sizeBytes > 0) {
-                                                        "（${RemoteController.formatBytes(file.sizeBytes)}）"
-                                                    } else {
-                                                        ""
-                                                    } + if (file.url == null) {
-                                                        AppLang.bi(
-                                                            isEn,
-                                                            " · 仅在 Mac 上",
-                                                            " · On Mac only",
-                                                        )
-                                                    } else {
-                                                        ""
-                                                    },
-                                                style = MaterialTheme.typography.labelMedium,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                                Box(
+                                    modifier = Modifier.padding(
+                                        start = if (msg.role == "user") {
+                                            0.dp
+                                        } else {
+                                            42.dp
+                                        },
+                                        top = 6.dp,
+                                    ),
+                                ) {
+                                    RemoteMediaFileCard(
+                                        file = file,
+                                        controller = controller,
+                                        isEn = isEn,
+                                        onPreviewImage = onPreviewImage,
+                                        onShowMessage = onShowMessage,
+                                    )
                                 }
                             }
                         }

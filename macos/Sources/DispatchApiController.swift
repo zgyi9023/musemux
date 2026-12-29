@@ -249,23 +249,24 @@ extension AppController {
       status = replies.contains(where: { $0.status == "done" }) ? "done" : "error"
     }
     let replyPayload: [[String: Any]] = replies.map { m in
-      var files: [[String: Any]] = []
-      for a in m.artifacts ?? [] {
-        var f: [String: Any] = ["kind": a.kind]
-        if let n = a.name { f["name"] = n }
-        if let p = a.localPath { f["localPath"] = p }
-        if let u = a.url { f["url"] = u }
-        if let s = a.sizeBytes { f["sizeBytes"] = s }
-        if let e = a.saveError { f["saveError"] = e }
-        files.append(f)
-      }
-      for att in m.attachments ?? [] {
-        var f: [String: Any] = ["kind": att.effectiveKind, "name": att.name]
-        if let p = att.localPath { f["localPath"] = p }
-        if let s = att.sizeBytes { f["sizeBytes"] = s }
-        files.append(f)
+      // 1.13.11: download reference included; bound callers get
+      // localPath stripped by stripLocalPaths, local Dispatch API
+      // callers keep it (same machine).
+      var files = remoteMediaFilesPayload(
+        containerKind: "group", containerId: group.id, message: m)
+      let localPaths = Dictionary(
+        ((m.artifacts ?? []).map { ($0.id, $0.localPath) }
+          + (m.attachments ?? []).map { ($0.id, $0.localPath) })
+          .compactMap { id, p in p.map { (id, $0) } },
+        uniquingKeysWith: { first, _ in first })
+      for i in files.indices {
+        if let fid = files[i]["fileId"] as? String,
+           let p = localPaths[fid] {
+          files[i]["localPath"] = p
+        }
       }
       return [
+        "id": m.id,
         "sender": m.senderName,
         "status": m.status == "waiting_approval" ? "waiting_confirmation" : m.status,
         "content": m.content,

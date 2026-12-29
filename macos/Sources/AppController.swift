@@ -6903,13 +6903,15 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     // Remote-host UI (original shell, relay data):
     "relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
     "relay.sendChat", "relay.newChat", "relay.listThreads",
-    "relay.selectThread", "relay.getGroup", "relay.sendGroup",
+    "relay.selectThread", "relay.getGroup", "relay.sendGroup", "relay.getDirect",
     "relay.setGroupWorkflow", "relay.refreshQuota", "relay.setChatIsolation",
     // 1.13.9 remote attachments: bound-device E2E only (relay or
     // LAN-E2E); legacy/token LAN callers are rejected in the router.
     "relay.attachmentBegin", "relay.attachmentChunk",
     "relay.attachmentStatus", "relay.attachmentFinish",
     "relay.attachmentAbort",
+    // 1.13.11 media download (Mac -> phone): bound-device E2E only.
+    "relay.mediaInfo", "relay.mediaChunk",
   ]
 
   /// Bound methods that only read Mac state; they get a higher rate
@@ -6918,7 +6920,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     "relay.hostInfo", "relay.dispatchMembers", "relay.dispatchGroups",
     "relay.dispatchStatus", "relay.dispatchReplies", "relay.confirmations",
     "relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
-    "relay.listThreads", "relay.getGroup",
+    "relay.listThreads", "relay.getGroup", "relay.getDirect", "relay.mediaInfo",
   ]
 
   /// Attachment channel decided from the frame source: a bound
@@ -6950,6 +6952,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
     // legitimate upload mid-file (sequential RPCs stay far below
     // this; it only bounds a flooding bound device).
     let isChunk = method == "relay.attachmentChunk"
+      || method == "relay.mediaChunk"
     let limit = isChunk
       ? (channel == .lan ? 6000 : 2000)
       : isRead ? 240 : 60
@@ -9005,6 +9008,18 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           return (false, nil, error.localizedDescription)
         }
       }
+      if method == "relay.mediaInfo" || method == "relay.mediaChunk" {
+        // Bound-device E2E only (relay-bound or LAN-bound branch);
+        // legacy/token callers are rejected below, so media bytes
+        // never travel plaintext LAN.
+        do {
+          return (true, try method == "relay.mediaInfo"
+            ? remoteMediaInfo(params: params)
+            : remoteMediaChunk(params: params), nil)
+        } catch {
+          return (false, nil, error.localizedDescription)
+        }
+      }
       if method == "relay.sendChat" || method == "relay.sendGroup" {
         let text = ((params["text"] as? String) ?? "")
           .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9038,13 +9053,15 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
       if dispatchSet.contains(method) {
         return await handleDispatchRelayRpc(method: method, params: params, caller: caller)
       }
-    } else if method.hasPrefix("relay.attachment") {
+    } else if method.hasPrefix("relay.attachment")
+      || method.hasPrefix("relay.media") {
       return (false, nil,
-        "attachment_bound_only: 附件上传仅限绑定设备加密通道（中继 E2E 或局域网 E2E），请先绑定手机")
+        "attachment_bound_only: 附件上传/媒体下载仅限绑定设备加密通道（中继 E2E 或局域网 E2E），请先绑定手机")
     } else if Self.boundRelayMethods.contains(method)
       && !["relay.snapshot", "relay.getChat", "relay.loadEarlierChat",
            "relay.sendChat", "relay.newChat", "relay.listThreads",
            "relay.selectThread", "relay.getGroup", "relay.sendGroup",
+           "relay.getDirect",
            "relay.setGroupWorkflow", "relay.refreshQuota",
            "relay.setChatIsolation"].contains(method) {
       return await handleDispatchRelayRpc(method: method, params: params, caller: caller)
@@ -9169,6 +9186,22 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
             "memoryIsolated": g.memoryIsolated,
           ]
         }
+        // 1.13.11: direct chats are readable on the phone (media
+        // included); local-only chats stay invisible (1.13.8).
+        let directList: [[String: Any]] = store.directChats
+          .filter(\.syncToOtherDevices).map { c in
+            let lastPreview = c.messages.last?.content
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+              .prefix(80) ?? ""
+            return [
+              "id": c.id,
+              "title": c.title,
+              "memberName": directMemberAlias(c.member),
+              "messageCount": c.messages.count,
+              "lastPreview": String(lastPreview),
+              "memoryIsolated": c.memoryIsolated,
+            ]
+          }
         let qpList: [[String: Any]] = store.quickPrompts.map { qp in
           ["id": qp.id, "label": qp.label, "content": qp.content]
         }
@@ -9180,6 +9213,7 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "activeAccountId": activeAccountId as Any,
           "accounts": accList,
           "groups": grpList,
+          "directChats": directList,
           "quickPrompts": qpList,
           "ts": nowMs(),
         ]
@@ -9742,33 +9776,11 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
             "createdAtMs": m.createdAtMs,
           ]
           if let err = m.error { item["error"] = err }
-          // File/attachment metadata for the phone: never localPath;
-          // inline image only when small enough for the relay frame.
-          var files: [[String: Any]] = []
-          for a in m.artifacts ?? [] {
-            var f: [String: Any] = ["kind": a.kind]
-            if let n = a.name { f["name"] = n }
-            if let u = a.url { f["url"] = u }
-            if let sz = a.sizeBytes { f["sizeBytes"] = sz }
-            if a.kind == "image", let d = a.dataUrl,
-               d.hasPrefix("data:image/"), d.count <= 180_000 {
-              f["imageDataUrl"] = d
-            }
-            files.append(f)
-          }
-          for att in m.attachments ?? [] {
-            var f: [String: Any] = [
-              "kind": att.effectiveKind, "name": att.name,
-            ]
-            if let sz = att.sizeBytes { f["sizeBytes"] = sz }
-            if att.effectiveKind == "image",
-               att.dataUrl.hasPrefix("data:image/"),
-               att.dataUrl.count <= 180_000 {
-              f["imageDataUrl"] = att.dataUrl
-            }
-            files.append(f)
-          }
-          if !files.isEmpty { item["files"] = Array(files.prefix(12)) }
+          // 1.13.11: metadata + download reference (never localPath);
+          // the phone pulls bodies via relay.mediaChunk (E2E).
+          let files = remoteMediaFilesPayload(
+            containerKind: "group", containerId: g.id, message: m)
+          if !files.isEmpty { item["files"] = files }
           return item
         }
         return (true, [
@@ -9781,6 +9793,37 @@ updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .
           "messages": msgs,
           "memoryIsolated": g.memoryIsolated,
           "syncToOtherDevices": g.syncToOtherDevices,
+        ], nil)
+
+      case "relay.getDirect":
+        guard let cid = params["chatId"] as? String,
+              let c = store.directChats.first(
+                where: { $0.id == cid && $0.syncToOtherDevices }) else {
+          return (false, nil, "单聊不存在")
+        }
+        let directMsgs: [[String: Any]] = c.messages.suffix(80).map { m in
+          var item: [String: Any] = [
+            "id": m.id,
+            "role": m.role,
+            "senderName": m.senderName,
+            "content": String(m.content.prefix(12_000)),
+            "status": m.status,
+            "createdAtMs": m.createdAtMs,
+          ]
+          if let err = m.error { item["error"] = err }
+          let files = remoteMediaFilesPayload(
+            containerKind: "direct", containerId: c.id, message: m)
+          if !files.isEmpty { item["files"] = files }
+          return item
+        }
+        return (true, [
+          "id": c.id,
+          "name": c.title,
+          "memberName": directMemberAlias(c.member),
+          "messageCount": c.messages.count,
+          "messages": directMsgs,
+          "memoryIsolated": c.memoryIsolated,
+          "syncToOtherDevices": c.syncToOtherDevices,
         ], nil)
 
       case "relay.setGroupWorkflow":

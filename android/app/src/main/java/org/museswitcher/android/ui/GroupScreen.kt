@@ -1238,7 +1238,7 @@ internal fun MessageBubble(
             ) {
                 Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
                     msg.attachments.orEmpty().forEach { att ->
-                        AttachmentPreview(att = att, isEn = isEn)
+                        AttachmentPreview(att = att, isEn = isEn, onShowMessage = onShowMessage)
                         Spacer(Modifier.height(6.dp))
                     }
                     if (msg.content.isNotBlank()) {
